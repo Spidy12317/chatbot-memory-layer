@@ -1,0 +1,780 @@
+{
+  "folder": "app/domain/services",
+  "flows": [
+    {
+      "id": "rank_candidates",
+      "title": "Score and rank memory candidates",
+      "entry": "app/domain/services/ranking.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "ranking.Ranker.rank()",
+          "name": "Combine the three search result lists",
+          "desc": "Turns rank positions from each search into one relevance score from 0 to 1.",
+          "inputs": [
+            [
+              "candidates",
+              "list[Candidate]",
+              "items found by keyword, meaning and entity search, with their rank in each"
+            ]
+          ],
+          "returns": "each item with a relevance score",
+          "details": [
+            {
+              "side": "left",
+              "title": "Rank fusion",
+              "items": [
+                {
+                  "k": "loop",
+                  "t": "For each candidate",
+                  "body": [
+                    {
+                      "k": "act",
+                      "t": "Add 1 / (60 + rank) for every list it appears in",
+                      "id": "p6089zg"
+                    }
+                  ],
+                  "id": "pfoadl2"
+                },
+                {
+                  "k": "act",
+                  "t": "Divide by the best possible total to get 0–1",
+                  "id": "psoo2sj"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "ranking.recency()",
+          "name": "Work out how fresh each item is",
+          "desc": "Counts sessions since the item was last seen, with a weak time fade.",
+          "inputs": [
+            [
+              "current session number",
+              "int",
+              ""
+            ],
+            [
+              "item type and status",
+              "",
+              "sets the half-life"
+            ]
+          ],
+          "returns": "a freshness value from 0 to 1",
+          "details": [
+            {
+              "side": "left",
+              "title": "Freshness",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Is it a preference?",
+                  "yes": [
+                    {
+                      "k": "ret",
+                      "t": "Send back 1 (never fades)",
+                      "id": "pvbcrs9"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "act",
+                      "t": "Halve for every N sessions (decision 20, fact 10, episode 5, question 3)",
+                      "id": "pgngosw"
+                    },
+                    {
+                      "k": "act",
+                      "t": "Also halve for every 90 days",
+                      "id": "pamg8m7"
+                    }
+                  ],
+                  "id": "pep91q9"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "ranking.Ranker.rank()",
+          "name": "Boost relevant items by freshness and importance",
+          "desc": "Freshness and importance can reorder relevant items but never rescue irrelevant ones.",
+          "returns": "final scores, weak matches dropped",
+          "details": [
+            {
+              "side": "left",
+              "title": "Final score",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Final = relevance × (1 + 0.5·freshness + 0.7·importance)",
+                  "id": "px6mozq"
+                },
+                {
+                  "k": "cond",
+                  "t": "Is relevance below the floor?",
+                  "yes": [
+                    {
+                      "k": "act",
+                      "t": "Drop the item",
+                      "id": "pqthxjd"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "act",
+                      "t": "Keep it",
+                      "id": "pre0ii9"
+                    }
+                  ],
+                  "id": "pdn0sw3"
+                },
+                {
+                  "k": "act",
+                  "t": "Sort best first",
+                  "id": "pg9r4fa"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "ranking.Ranker.rank()",
+          "name": "Decide whether anything matched well",
+          "desc": "If not, the caller falls back to the topic's active context.",
+          "returns": "the ranked items and a 'no good match' flag",
+          "details": [
+            {
+              "side": "left",
+              "title": "Good match?",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Is the best final score at or above the threshold?",
+                  "yes": [
+                    {
+                      "k": "ret",
+                      "t": "Send back ranked items, no fallback",
+                      "id": "pcnbm59"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "ret",
+                      "t": "Send back ranked items, fallback needed",
+                      "id": "po3c51j"
+                    }
+                  ],
+                  "id": "pur2cpo"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "title": "Ranking settings",
+          "subtitle": "RankingWeights (domain value object)",
+          "rows": [
+            [
+              "rrf_k",
+              "int",
+              "rank fusion constant, 60"
+            ],
+            [
+              "w_recency",
+              "float",
+              "0.5"
+            ],
+            [
+              "w_importance",
+              "float",
+              "0.7"
+            ],
+            [
+              "relevance_floor",
+              "float",
+              "0.2"
+            ],
+            [
+              "fallback_threshold",
+              "float",
+              "best score below this triggers fallback, 0.35"
+            ],
+            [
+              "half_life_sessions",
+              "dict",
+              "per type: preference ∞, decision 20, fact 10, entity 15, episode 5 (active), open_question 3"
+            ],
+            [
+              "half_life_days",
+              "float",
+              "90"
+            ]
+          ],
+          "id": "robwien"
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s3",
+          "tone": "idea",
+          "text": "Weights are starting guesses; the retrieval log keeps every signal so they can be tuned later.",
+          "id": "m2jq1w2"
+        },
+        {
+          "anchor": "s1",
+          "tone": "check",
+          "text": "Tests: an item in all three lists outranks one in a single list; scores stay within 0–1.",
+          "id": "ma6ewsh"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    },
+    {
+      "id": "expand_query",
+      "title": "Fill in vague follow-ups with names from recent turns",
+      "entry": "app/domain/services/query.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "query.QueryExpander.expand()",
+          "name": "Find known names in the recent turns",
+          "desc": "Follow-ups like 'what about that one?' carry no searchable words of their own.",
+          "inputs": [
+            [
+              "the user's message",
+              "str",
+              ""
+            ],
+            [
+              "recent turns",
+              "list[Turn]",
+              "last few turns of this session"
+            ],
+            [
+              "known entities",
+              "list[Entity]",
+              "the topic's named things and aliases"
+            ]
+          ],
+          "details": [
+            {
+              "side": "left",
+              "title": "Match names",
+              "items": [
+                {
+                  "k": "loop",
+                  "t": "For each known entity",
+                  "body": [
+                    {
+                      "k": "cond",
+                      "t": "Does its name or an alias appear in the message or recent turns?",
+                      "yes": [
+                        {
+                          "k": "act",
+                          "t": "Remember it (message hits count first)",
+                          "id": "p53rs5c"
+                        }
+                      ],
+                      "no": [],
+                      "id": "ptuz8pt"
+                    }
+                  ],
+                  "id": "pfn3qcg"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "query.QueryExpander.expand()",
+          "name": "Find episode detail names in the message",
+          "desc": "'fuel', 'distance' point at an active episode with that detail.",
+          "inputs": [
+            [
+              "active episodes",
+              "list[MemoryItem]",
+              "with their known and missing details"
+            ]
+          ],
+          "details": [
+            {
+              "side": "left",
+              "title": "Detail match",
+              "items": [
+                {
+                  "k": "loop",
+                  "t": "For each active episode",
+                  "body": [
+                    {
+                      "k": "cond",
+                      "t": "Does the message mention one of its detail names?",
+                      "yes": [
+                        {
+                          "k": "act",
+                          "t": "Mark the episode as a direct hit",
+                          "id": "pwu42b0"
+                        }
+                      ],
+                      "no": [],
+                      "id": "p9bysj0"
+                    }
+                  ],
+                  "id": "pa6vy17"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "query.QueryExpander.expand()",
+          "name": "Build the expanded query",
+          "returns": "the search text, matched entity ids and episode hits",
+          "details": [
+            {
+              "side": "left",
+              "title": "Result",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Add up to 5 matched names to the message text",
+                  "id": "pxd5i0i"
+                },
+                {
+                  "k": "ret",
+                  "t": "Send back expanded text, entity ids, episode hits",
+                  "id": "ped7uic"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s2",
+          "tone": "check",
+          "text": "Tests: 'how much fuel did I spend?' marks an active trip episode that has a fuel detail.",
+          "id": "m94ifcq"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    },
+    {
+      "id": "pack_context",
+      "title": "Remove near-duplicates and fill the token budget",
+      "entry": "app/domain/services/packing.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "packing.mmr_select()",
+          "name": "Remove near-duplicate items",
+          "desc": "Five rewordings of one fact shouldn't fill the budget.",
+          "inputs": [
+            [
+              "ranked items",
+              "list[ScoredItem]",
+              "with embeddings when available"
+            ]
+          ],
+          "details": [
+            {
+              "side": "left",
+              "title": "Pick diverse items",
+              "items": [
+                {
+                  "k": "loop",
+                  "t": "Until enough items are picked",
+                  "body": [
+                    {
+                      "k": "act",
+                      "t": "Pick the item with best 0.7·score − 0.3·similarity to picked ones",
+                      "id": "pc7udky"
+                    }
+                  ],
+                  "id": "p5w3unk"
+                },
+                {
+                  "k": "cond",
+                  "t": "No embeddings (embedder down)?",
+                  "yes": [
+                    {
+                      "k": "act",
+                      "t": "Compare by shared words instead",
+                      "id": "p15x5p5"
+                    }
+                  ],
+                  "no": [],
+                  "id": "p9rpw5w"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "packing.ContextPacker.pack()",
+          "name": "Fill the budget in priority order",
+          "desc": "Digest first, then active episodes, recent turns, then ranked items.",
+          "inputs": [
+            [
+              "token budget",
+              "int",
+              ""
+            ],
+            [
+              "digest",
+              "str",
+              ""
+            ],
+            [
+              "active episodes",
+              "list",
+              ""
+            ],
+            [
+              "recent turns",
+              "list",
+              ""
+            ],
+            [
+              "picked items",
+              "list",
+              ""
+            ]
+          ],
+          "returns": "the context pack and tokens used",
+          "details": [
+            {
+              "side": "left",
+              "title": "Budget",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Count tokens roughly (4 characters each)",
+                  "id": "p4bebtc"
+                },
+                {
+                  "k": "act",
+                  "t": "Add the digest, cut to 30% of budget",
+                  "id": "pywww93"
+                },
+                {
+                  "k": "act",
+                  "t": "Add active episodes",
+                  "id": "pvg3s2o"
+                },
+                {
+                  "k": "act",
+                  "t": "Add recent turns, newest first",
+                  "id": "plw1aub"
+                },
+                {
+                  "k": "loop",
+                  "t": "For each picked item, best first",
+                  "body": [
+                    {
+                      "k": "cond",
+                      "t": "Does it still fit?",
+                      "yes": [
+                        {
+                          "k": "act",
+                          "t": "Add it with its source session and turns",
+                          "id": "pha5m54"
+                        }
+                      ],
+                      "no": [
+                        {
+                          "k": "act",
+                          "t": "Skip it",
+                          "id": "p2y3w18"
+                        }
+                      ],
+                      "id": "prluj14"
+                    }
+                  ],
+                  "id": "p5d0r0q"
+                },
+                {
+                  "k": "ret",
+                  "t": "Send back the pack and tokens used",
+                  "id": "pqb7fxb"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s2",
+          "tone": "check",
+          "text": "Tests: never exceeds the budget; digest is always present when one exists.",
+          "id": "mde9p4u"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    },
+    {
+      "id": "merge_extraction",
+      "title": "Merge what the AI extracted into the topic's memory",
+      "entry": "app/domain/services/merging.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "merging.MemoryMerger.merge()",
+          "name": "Sort each extracted item into new, repeat or update",
+          "desc": "Repeats strengthen an item; updates replace the old one.",
+          "inputs": [
+            [
+              "extraction",
+              "Extraction",
+              "items, entities, episode updates from the AI"
+            ],
+            [
+              "existing items",
+              "list[MemoryItem]",
+              "the topic's active items"
+            ]
+          ],
+          "details": [
+            {
+              "side": "left",
+              "title": "Per item",
+              "items": [
+                {
+                  "k": "loop",
+                  "t": "For each extracted item",
+                  "body": [
+                    {
+                      "k": "cond",
+                      "t": "Does the AI say it repeats an existing item?",
+                      "yes": [
+                        {
+                          "k": "act",
+                          "t": "Add one mention and mark it seen this session",
+                          "id": "porsw2g"
+                        }
+                      ],
+                      "no": [
+                        {
+                          "k": "cond",
+                          "t": "Does it say it changes an existing item?",
+                          "yes": [
+                            {
+                              "k": "act",
+                              "t": "Create the new item; mark the old one replaced by it",
+                              "id": "p879970"
+                            }
+                          ],
+                          "no": [
+                            {
+                              "k": "act",
+                              "t": "Create the new item",
+                              "id": "pid5q2v"
+                            }
+                          ],
+                          "id": "pi81wev"
+                        }
+                      ],
+                      "id": "pi5csjr"
+                    }
+                  ],
+                  "id": "p9rd9xj"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "merging.MemoryMerger.merge()",
+          "name": "Update episodes",
+          "desc": "Fills known details, keeps missing ones visible, closes finished episodes.",
+          "details": [
+            {
+              "side": "left",
+              "title": "Episodes",
+              "items": [
+                {
+                  "k": "loop",
+                  "t": "For each episode update",
+                  "body": [
+                    {
+                      "k": "cond",
+                      "t": "Is it a new episode?",
+                      "yes": [
+                        {
+                          "k": "act",
+                          "t": "Create it with its known and missing details",
+                          "id": "pn85ysb"
+                        }
+                      ],
+                      "no": [
+                        {
+                          "k": "act",
+                          "t": "Fill in the details given",
+                          "id": "pp44qq2"
+                        },
+                        {
+                          "k": "cond",
+                          "t": "Is it finished?",
+                          "yes": [
+                            {
+                              "k": "act",
+                              "t": "Mark it done",
+                              "id": "ptexsuq"
+                            }
+                          ],
+                          "no": [],
+                          "id": "pqtpexk"
+                        }
+                      ],
+                      "id": "pp1dvp4"
+                    },
+                    {
+                      "k": "act",
+                      "t": "Rewrite its text from its details",
+                      "link": {
+                        "tab": "app/domain/entities",
+                        "flow": "episode_text"
+                      },
+                      "id": "p4j331r"
+                    }
+                  ],
+                  "id": "pn7obyd"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "importance.score()",
+          "name": "Score the importance of new and changed items",
+          "link": {
+            "tab": "app/domain/services",
+            "flow": "importance_score"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "merging.MemoryMerger.merge()",
+          "name": "Send back the change set",
+          "returns": "items to add, items to update, entities to save, links to turns"
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s1",
+          "tone": "check",
+          "text": "Tests: repeat bumps mention count; a change marks the old item replaced; replaced items never come back in search.",
+          "id": "m9mtnpc"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    },
+    {
+      "id": "importance_score",
+      "title": "Score how important a memory is",
+      "entry": "app/domain/services/importance.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "importance.score()",
+          "name": "Combine four importance signals",
+          "desc": "Computed once when saved, so it costs nothing at retrieval.",
+          "inputs": [
+            [
+              "AI rating",
+              "int 1–10",
+              "would this matter in a later session?"
+            ],
+            [
+              "type",
+              "MemoryType",
+              ""
+            ],
+            [
+              "mention count",
+              "int",
+              "sessions that raised it"
+            ],
+            [
+              "cues",
+              "list[str]",
+              "explicit 'remember', corrections, user-stated vs suggested"
+            ]
+          ],
+          "returns": "importance from 0 to 1",
+          "details": [
+            {
+              "side": "left",
+              "title": "Formula",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "AI rating part: 0.4 × (rating − 1) / 9",
+                  "id": "pjaqa3b"
+                },
+                {
+                  "k": "act",
+                  "t": "Type part: 0.2 × type weight (decision 0.8 … entity 0.3)",
+                  "id": "pyvue58"
+                },
+                {
+                  "k": "act",
+                  "t": "Repetition part: 0.2 × min(1, log2(1 + mentions) / 3)",
+                  "id": "p7nh94q"
+                },
+                {
+                  "k": "act",
+                  "t": "Cue part: 0.2 × cue strength",
+                  "id": "psm58sp"
+                },
+                {
+                  "k": "ret",
+                  "t": "Send back the total, kept between 0 and 1",
+                  "id": "pjcvij7"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    }
+  ],
+  "purpose": "Domain services: business rules that span several entities."
+}

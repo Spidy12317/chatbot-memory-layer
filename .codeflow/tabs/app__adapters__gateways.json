@@ -1,0 +1,446 @@
+{
+  "folder": "app/adapters/gateways",
+  "flows": [
+    {
+      "id": "claude_extractor",
+      "title": "Ask Claude to extract memories",
+      "entry": "app/adapters/gateways/claude_llm.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "ClaudeMemoryExtractor.extract()",
+          "name": "Build the extraction request",
+          "desc": "Gives Claude the new turns plus what the topic already knows, so it can spot repeats and changes.",
+          "details": [
+            {
+              "side": "left",
+              "title": "Prompt",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "List existing active items and episodes with short ids",
+                  "id": "p8lvvqb"
+                },
+                {
+                  "k": "act",
+                  "t": "Add the new turns",
+                  "id": "p39o2q8"
+                },
+                {
+                  "k": "act",
+                  "t": "Ask for typed items, entities, episode updates, ratings and cues",
+                  "id": "ptguph4"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "try",
+          "id": "s2",
+          "header": "Call Claude",
+          "body": [
+            {
+              "kind": "step",
+              "id": "s2a",
+              "module": "AsyncAnthropic.messages.parse()",
+              "name": "Ask Claude for a structured answer",
+              "desc": "The answer must match the extraction schema.",
+              "details": [
+                {
+                  "side": "left",
+                  "title": "Call",
+                  "items": [
+                    {
+                      "k": "ext",
+                      "t": "Ask Claude to extract memories",
+                      "id": "p38tkxb"
+                    },
+                    {
+                      "k": "cond",
+                      "t": "Did Claude refuse or stop early?",
+                      "yes": [
+                        {
+                          "k": "raise",
+                          "t": "Stop: extraction failed",
+                          "id": "pgyssue"
+                        }
+                      ],
+                      "no": [
+                        {
+                          "k": "ret",
+                          "t": "Send back the validated extraction",
+                          "id": "pfu5h3r"
+                        }
+                      ],
+                      "id": "pgexcig"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "except": {
+            "label": "anthropic.APIError",
+            "title": "Claude unreachable or erroring",
+            "items": [
+              {
+                "k": "raise",
+                "t": "Stop: extraction failed (the worker retries the job)",
+                "id": "pm9u8zn"
+              }
+            ]
+          }
+        }
+      ],
+      "refs": [
+        {
+          "title": "Implements",
+          "rows": [
+            [
+              "MemoryExtractor",
+              "port",
+              "app/application/ports"
+            ]
+          ],
+          "id": "r2vkzlt"
+        },
+        {
+          "title": "Settings",
+          "rows": [
+            [
+              "EXTRACTION_MODEL",
+              "str",
+              "default claude-opus-5-5; set to claude-haiku-5-5 to cut cost"
+            ],
+            [
+              "ANTHROPIC_API_KEY",
+              "env",
+              "or an `ant auth login` profile"
+            ]
+          ],
+          "id": "raa9ozh"
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s2a",
+          "tone": "check",
+          "text": "Package: anthropic (Python SDK). Use output_format with a Pydantic model; no prefill; effort low.",
+          "id": "m7fs7wr"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    },
+    {
+      "id": "claude_digest",
+      "title": "Ask Claude to update the topic digest",
+      "entry": "app/adapters/gateways/claude_llm.py:120",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "try",
+          "id": "s1",
+          "header": "Fold changes into the digest",
+          "body": [
+            {
+              "kind": "step",
+              "id": "s1a",
+              "module": "ClaudeDigestWriter.fold()",
+              "name": "Ask Claude to rewrite the digest with the changes",
+              "desc": "Keeps decisions, preferences, open episodes and questions; drops replaced facts.",
+              "details": [
+                {
+                  "side": "left",
+                  "title": "Call",
+                  "items": [
+                    {
+                      "k": "act",
+                      "t": "Send the current digest and the changed items",
+                      "id": "pn22tbl"
+                    },
+                    {
+                      "k": "ext",
+                      "t": "Ask Claude for the new digest within the word limit",
+                      "id": "pvfpxxa"
+                    },
+                    {
+                      "k": "ret",
+                      "t": "Send back the new digest text",
+                      "id": "pvr012v"
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "except": {
+            "label": "anthropic.APIError",
+            "title": "Claude unreachable",
+            "items": [
+              {
+                "k": "raise",
+                "t": "Stop: digest update failed (the worker retries)",
+                "id": "ps9ydyt"
+              }
+            ]
+          }
+        }
+      ],
+      "refs": [
+        {
+          "title": "Implements",
+          "rows": [
+            [
+              "DigestWriter",
+              "port",
+              "app/application/ports"
+            ]
+          ],
+          "id": "rsvaaxl"
+        },
+        {
+          "title": "Settings",
+          "rows": [
+            [
+              "DIGEST_MODEL",
+              "str",
+              "default claude-opus-5-5"
+            ],
+            [
+              "DIGEST_MAX_TOKENS",
+              "int",
+              "500"
+            ]
+          ],
+          "id": "r0kfd23"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    },
+    {
+      "id": "local_embedder",
+      "title": "Turn text into vectors on this machine",
+      "entry": "app/adapters/gateways/embedder.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "FastEmbedEmbedder.__init__()",
+          "name": "Load the small embedding model once",
+          "desc": "Loaded at startup; if it fails, the embedder reports itself unavailable.",
+          "details": [
+            {
+              "side": "left",
+              "title": "Load",
+              "items": [
+                {
+                  "k": "try",
+                  "body": [
+                    {
+                      "k": "act",
+                      "t": "Load bge-small (384 numbers per text)",
+                      "id": "pexlp36"
+                    }
+                  ],
+                  "except": "Exception",
+                  "handler": [
+                    {
+                      "k": "act",
+                      "t": "Remember it is unavailable",
+                      "id": "pk055fi"
+                    }
+                  ],
+                  "id": "p0yrfrt"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "FastEmbedEmbedder.embed()",
+          "name": "Turn texts into vectors without blocking requests",
+          "details": [
+            {
+              "side": "left",
+              "title": "Embed",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Is the model available?",
+                  "yes": [
+                    {
+                      "k": "act",
+                      "t": "Run it in a worker thread",
+                      "id": "py17rf9"
+                    },
+                    {
+                      "k": "ret",
+                      "t": "Send back one vector per text",
+                      "id": "py7o0rp"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "raise",
+                      "t": "Stop: embedder unavailable",
+                      "id": "pnn8ume"
+                    }
+                  ],
+                  "id": "p1dqh32"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "title": "Implements",
+          "rows": [
+            [
+              "Embedder",
+              "port",
+              "app/application/ports"
+            ]
+          ],
+          "id": "rf4raiy"
+        },
+        {
+          "title": "Settings",
+          "rows": [
+            [
+              "EMBED_MODEL",
+              "str",
+              "BAAI/bge-small-en-v1.5"
+            ],
+            [
+              "EMBED_ENABLED",
+              "bool",
+              "true; false runs keyword + entity search only"
+            ]
+          ],
+          "id": "rshgtk8"
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s1",
+          "tone": "check",
+          "text": "Package: fastembed (ONNX, no PyTorch). Query vectors cached for 10 minutes.",
+          "id": "m5lq366"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    },
+    {
+      "id": "lru_cache",
+      "title": "In-memory hot cache",
+      "entry": "app/adapters/gateways/cache.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "TtlLruCache.get()",
+          "name": "Get a value if it is fresh",
+          "details": [
+            {
+              "side": "left",
+              "title": "Get",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Is it stored and not expired?",
+                  "yes": [
+                    {
+                      "k": "act",
+                      "t": "Mark it recently used",
+                      "id": "ppxlsiv"
+                    },
+                    {
+                      "k": "ret",
+                      "t": "Send back the value",
+                      "id": "pj0cnux"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "ret",
+                      "t": "Send back nothing",
+                      "id": "pcmm9lx"
+                    }
+                  ],
+                  "id": "pn0mm39"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "TtlLruCache.set()",
+          "name": "Store a value with an expiry, evicting the oldest when full"
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "TtlLruCache.drop_prefix()",
+          "name": "Drop all entries for a topic or session"
+        }
+      ],
+      "refs": [
+        {
+          "title": "Implements",
+          "rows": [
+            [
+              "Cache",
+              "port",
+              "app/application/ports"
+            ]
+          ],
+          "id": "rc5h4rz"
+        },
+        {
+          "title": "Settings",
+          "rows": [
+            [
+              "CACHE_MAX_ENTRIES",
+              "int",
+              "10000"
+            ],
+            [
+              "CACHE_TTL_SECONDS",
+              "int",
+              "60 (digest also checked by version)"
+            ]
+          ],
+          "id": "rbv5y9r"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    }
+  ],
+  "purpose": "Implementations of gateway ports for external services (LLMs, payment, email).",
+  "positions": {
+    "frame:claude_extractor": {
+      "dx": 774,
+      "dy": -3
+    },
+    "frame:claude_digest": {
+      "dx": 630,
+      "dy": 20
+    }
+  },
+  "positionsLayout": 2
+}

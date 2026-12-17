@@ -1,0 +1,21 @@
+{
+  "visible": true,
+  "orchestrator": {
+    "notes": ""
+  },
+  "agents": [
+    {
+      "id": "a4isl67",
+      "name": "agent-1",
+      "type": "general-purpose",
+      "isolation": "none"
+    },
+    {
+      "id": "atuqp6j",
+      "name": "agent-2",
+      "type": "general-purpose",
+      "isolation": "none"
+    }
+  ],
+  "tasks": []
+}

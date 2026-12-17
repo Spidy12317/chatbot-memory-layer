@@ -1,0 +1,406 @@
+{
+  "folder": "app/adapters/repositories",
+  "flows": [
+    {
+      "id": "pg_search",
+      "title": "Search and read memory items in memory",
+      "entry": "app/adapters/repositories/memory_search.py:1",
+      "change": "new",
+      "status": "done",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "InMemoryMemoryRepository.search()",
+          "name": "Run keyword, meaning and entity search over the topic's items",
+          "desc": "All three run on in-process indexes; a few milliseconds per topic.",
+          "inputs": [
+            [
+              "expanded query text",
+              "str",
+              ""
+            ],
+            [
+              "query vector",
+              "list[float] | nothing",
+              "missing when the embedder is down"
+            ],
+            [
+              "entity ids",
+              "list",
+              ""
+            ],
+            [
+              "filters",
+              "",
+              "user, topic (or all user topics), types, active only"
+            ]
+          ],
+          "returns": "candidates with their rank in each list",
+          "details": [
+            {
+              "side": "left",
+              "title": "Three searches",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Keyword: score words with BM25 over the topic's word index, top 50",
+                  "id": "pquntkp"
+                },
+                {
+                  "k": "cond",
+                  "t": "Is there a query vector?",
+                  "yes": [
+                    {
+                      "k": "act",
+                      "t": "Meaning: cosine against the topic's vector matrix, top 50",
+                      "id": "plqi0yd"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "act",
+                      "t": "Skip the meaning part",
+                      "id": "pkbq1kg"
+                    }
+                  ],
+                  "id": "pwbmhxl"
+                },
+                {
+                  "k": "act",
+                  "t": "Entity: items linked to matched entities, top 50",
+                  "id": "p9v1s1m"
+                },
+                {
+                  "k": "act",
+                  "t": "Join the parts, keeping each item's rank per part",
+                  "id": "p72bq4t"
+                },
+                {
+                  "k": "ret",
+                  "t": "Send back the candidates",
+                  "id": "pvn4ht2"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "InMemoryMemoryRepository.active_context()",
+          "name": "Read the topic's active context",
+          "desc": "Open episodes, open questions and recent important items, for the fallback.",
+          "returns": "up to 20 items"
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "InMemoryMemoryRepository.active_items()",
+          "name": "Read active items, episodes and entities"
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "InMemoryMemoryRepository.changed_since()",
+          "name": "Read items changed since a time"
+        },
+        {
+          "kind": "step",
+          "id": "s5",
+          "module": "InMemoryMemoryRepository.apply()",
+          "name": "Apply an extraction's changes and refresh the topic's indexes",
+          "desc": "Word index updated per item; vector matrix rebuilt on next search."
+        }
+      ],
+      "refs": [
+        {
+          "title": "Implements",
+          "rows": [
+            [
+              "MemoryRepository",
+              "port",
+              "app/application/ports"
+            ]
+          ],
+          "id": "rb8y2ue"
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s1",
+          "tone": "idea",
+          "text": "v2: a Postgres + pgvector adapter implements the same port.",
+          "id": "m66gd2l"
+        }
+      ],
+      "origin": "manual"
+    },
+    {
+      "id": "pg_store",
+      "title": "Store topics, sessions, turns, digests and logs in memory",
+      "entry": "app/adapters/repositories/memory_store.py:1",
+      "change": "new",
+      "status": "done",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s0",
+          "module": "InMemoryDatabase",
+          "name": "Hold all tables as dictionaries in one shared object",
+          "desc": "Every in-memory store reads and writes the same object."
+        },
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "InMemoryTopicRepository",
+          "name": "Save and read topics and sessions",
+          "details": [
+            {
+              "side": "left",
+              "title": "Topics and sessions",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Create a topic",
+                  "id": "pe6ngu2"
+                },
+                {
+                  "k": "act",
+                  "t": "Read a topic only if the user owns it and it isn't deleted",
+                  "id": "p0e34nh"
+                },
+                {
+                  "k": "act",
+                  "t": "Take the next session number (no await in between, so it is atomic)",
+                  "id": "p0hfmrh"
+                },
+                {
+                  "k": "act",
+                  "t": "End idle sessions; mark sessions or topics deleted",
+                  "id": "pk1tmmc"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "InMemoryTurnRepository.add_many()",
+          "name": "Save turns, skipping ones already saved",
+          "details": [
+            {
+              "side": "left",
+              "title": "Turns",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Give each turn the next number in its session",
+                  "id": "pxtdhda"
+                },
+                {
+                  "k": "act",
+                  "t": "Skip a turn whose chatbot id is already stored",
+                  "id": "psotkfz"
+                },
+                {
+                  "k": "act",
+                  "t": "Read recent turns, or turns after a number",
+                  "id": "pd7ahtn"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "InMemoryDigestRepository",
+          "name": "Read and save digests with a version check",
+          "details": [
+            {
+              "side": "left",
+              "title": "Digest",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Is the stored version still the one we read?",
+                  "yes": [
+                    {
+                      "k": "act",
+                      "t": "Save the new text, version + 1",
+                      "id": "pkw8lgf"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "ret",
+                      "t": "Send back: someone else updated it",
+                      "id": "p4zus3z"
+                    }
+                  ],
+                  "id": "pq5fjy6"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s5",
+          "module": "InMemoryRetrievalLog / InMemoryPurger",
+          "name": "Keep recent retrieval logs and purge forgotten data",
+          "details": [
+            {
+              "side": "left",
+              "title": "Logs and purge",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Keep the last 10,000 retrieval logs",
+                  "id": "pw274sg"
+                },
+                {
+                  "k": "act",
+                  "t": "Delete a session's or topic's turns, items, links, entities, logs",
+                  "id": "pa0gkef"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "title": "Implements",
+          "rows": [
+            [
+              "TopicRepository, TurnRepository, DigestRepository, RetrievalLog, Purger",
+              "ports",
+              "app/application/ports"
+            ]
+          ],
+          "id": "r6ydu3z"
+        }
+      ],
+      "origin": "manual"
+    },
+    {
+      "id": "pg_jobs",
+      "title": "Background job queue in memory",
+      "entry": "app/adapters/repositories/memory_jobs.py:1",
+      "change": "new",
+      "status": "done",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "InMemoryJobQueue.enqueue()",
+          "name": "Queue a job, at most one waiting per topic and kind",
+          "details": [
+            {
+              "side": "left",
+              "title": "Enqueue",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Is one already waiting for this topic and kind?",
+                  "yes": [
+                    {
+                      "k": "ret",
+                      "t": "Send back the waiting job",
+                      "id": "pfiqvhm"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "act",
+                      "t": "Add it and wake the worker",
+                      "id": "pwjwzfs"
+                    },
+                    {
+                      "k": "ret",
+                      "t": "Send back the new job",
+                      "id": "pclt1az"
+                    }
+                  ],
+                  "id": "plo6ren"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "InMemoryJobQueue.claim()",
+          "name": "Claim the oldest due job",
+          "returns": "the job, or nothing"
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "InMemoryJobQueue.complete() / fail()",
+          "name": "Finish a job, or schedule a retry",
+          "details": [
+            {
+              "side": "left",
+              "title": "Finish",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Did it fail?",
+                  "yes": [
+                    {
+                      "k": "cond",
+                      "t": "Under 5 attempts?",
+                      "yes": [
+                        {
+                          "k": "act",
+                          "t": "Retry later, waiting longer each time",
+                          "id": "p9fnlfw"
+                        }
+                      ],
+                      "no": [
+                        {
+                          "k": "act",
+                          "t": "Mark it dead and keep the error",
+                          "id": "p8s2ya9"
+                        }
+                      ],
+                      "id": "p7pp4hf"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "act",
+                      "t": "Mark it done",
+                      "id": "peb6z3c"
+                    }
+                  ],
+                  "id": "pqh3jru"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "title": "Implements",
+          "rows": [
+            [
+              "JobQueue",
+              "port",
+              "app/application/ports"
+            ]
+          ],
+          "id": "r2k05qq"
+        }
+      ],
+      "origin": "manual"
+    }
+  ],
+  "purpose": "Implementations of repository ports (SQL, document store, in-memory)."
+}

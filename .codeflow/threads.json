@@ -1,0 +1,146 @@
+[
+  {
+    "id": "t0hod4y",
+    "folder": null,
+    "ref": null,
+    "status": "open",
+    "messages": [
+      {
+        "id": "mftckgb",
+        "author": "claude",
+        "text": "Requirements are drafted. The core idea: since conversations have no keys, we create them when writing. A background worker turns turns into typed memory items (facts, decisions, preferences, open questions, entities) and keeps a rolling digest for each topic. Retrieval then has three tiers: recent turns plus the digest, which are key lookups that take about 1 ms, then a hybrid search (keyword, meaning, recency and importance) over earlier sessions in the topic, with no LLM on the hot path. A knowledge graph stays out of scope for now; entity extraction keeps the door open for adding one later.\n\nI'd like your answers on these (here or on the board):\n1. Topic: does the chatbot pass the topic id, or should we work it out from the messages?\n2. Shipping: a standalone HTTP service, or a Python library inside the chatbot?\n3. LLM on the hot path: I assumed none (heuristics and a small local embedder) to keep retrieval p95 under 150 ms. OK?\n4. Concurrency: can a topic have a few sessions active at once? I assumed yes.\n5. Freshness: is it enough that items from the current session are searchable from the next session onward, with raw recent turns covering the current one?\n6. Topic size: I assumed under about 200 sessions per topic and about 10k users. Are these right?\n7. Evaluation set: do you have one, or should we build a small synthetic set?\nPlease also confirm or reject the stack assumption (FastAPI, Postgres with pgvector and full-text search, Redis), the security lines and the four app decisions.",
+        "at": "2026-12-17T07:26:01.422Z"
+      },
+      {
+        "id": "mu5ij21",
+        "author": "user",
+        "text": "I answered on the board:\n• Confirmed decision d_tiers 'Three memory tiers → 1) working memory: last N turns of this session; 2) topic digest: precomputed summary of earlier sessions; 3) searchable items from earlier sessions'\nUpdate what these affect.",
+        "at": "2026-12-17T07:30:44.569Z"
+      },
+      {
+        "id": "mksfa19",
+        "author": "user",
+        "text": "I answered on the board:\n• Confirmed decision d_async 'Write path is asynchronous → Ingest stores the turn and enqueues; extraction, embedding and digest refresh run in a worker'\nUpdate what these affect.",
+        "at": "2026-12-17T07:30:56.990Z"
+      },
+      {
+        "id": "mn7mx8z",
+        "author": "user",
+        "text": "I answered on the board:\n• Rejected decision d_scope 'Retrieval scope → Hard-filter by tenant + user + topic first, then search; cross-topic only when asked'\nUpdate what these affect.",
+        "at": "2026-12-17T07:31:08.095Z"
+      },
+      {
+        "id": "m2f9dky",
+        "author": "user",
+        "text": "I answered on the board:\n• Q q_topic 'Who decides which topic a session belongs to?' → 'T'\n• Q q_deploy 'How should the memory layer be shipped?' → 't'\nUpdate what these affect.",
+        "at": "2026-12-17T07:31:50.211Z"
+      },
+      {
+        "id": "my4hpdj",
+        "author": "user",
+        "text": "I answered on the board:\n• Q q_topic 'Who decides which topic a session belongs to?' → 'The user will create a new topic and all the sessions under that\n'\nUpdate what these affect.",
+        "at": "2026-12-17T07:32:05.490Z"
+      },
+      {
+        "id": "m22moh2",
+        "author": "user",
+        "text": "I answered on the board:\n• Q q_deploy 'How should the memory layer be shipped?' → answer cleared\nUpdate what these affect.",
+        "at": "2026-12-17T07:32:26.466Z"
+      },
+      {
+        "id": "my27c0x",
+        "author": "user",
+        "text": "I answered on the board:\n• Q q_eval 'Do you have (or want) an evaluation set of conversations with expected recalls?' → 'Not now'\nUpdate what these affect.",
+        "at": "2026-12-17T07:34:53.001Z"
+      },
+      {
+        "id": "m3twe9k",
+        "author": "claude",
+        "text": "Done. I confirmed the stack as Python, FastAPI and Postgres (pgvector plus full-text search), with Redis removed. Hot data (topic digests, recent turns, query embeddings) now sits in an in-process LRU cache with a TTL, and Postgres stays the source of truth. I added a \"Hot cache\" decision for you to confirm. Its one catch: with several instances, each has its own cache, so we invalidate entries with version stamps and a short TTL. That's fine for now.\n\nI also took in your board answers: the user creates topics and the chatbot passes the topic id, and there's no evaluation set for now.\n\nOne thing I need from you: you rejected \"Retrieval scope\" (filter by tenant, user and topic before searching). What should it be instead? Should search always cover all of the user's topics, or should the tenant/user filter go?\n\nStill open on the board: how to ship it (service or library), the embedder, LLM and caller assumptions, the security lines, the NFR tiles (scale, concurrency, freshness, hot-path LLM, topic size), and the \"Unit of memory\" and \"Hot cache\" decisions.",
+        "at": "2026-12-17T07:37:24.960Z"
+      },
+      {
+        "id": "mzchfu9",
+        "author": "user",
+        "text": "Approved Requirements. Go ahead with the API.",
+        "at": "2026-12-17T07:37:39.046Z"
+      },
+      {
+        "id": "m2evlza",
+        "author": "claude",
+        "text": "I approved Requirements on your go-ahead, and the API stage is drafted with 12 endpoints.\n• Topics and sessions: create a topic, get a topic, start a session, end a session.\n• Writes: POST /sessions/{id}/turns. It stores the turns and queues the work; no LLM runs on this call, and retries are safe thanks to client_turn_id.\n• Retrieval: POST /topics/{id}/context is the main call. It returns the digest, ranked memories and recent turns within a token budget, with sources and degraded-mode flags. Also GET /digest and GET /memories.\n• Debugging: GET /retrievals/{id} shows the score for each signal.\n• Forget: DELETE a session or a topic. Plus /healthz.\n\nBefore the API can be approved:\n1. q_scope: what should retrieval search by default? (You rejected the earlier scope.)\n2. q_deploy: standalone HTTP service, or a library?\n3. Confirm or reject the \"API auth\" decision: X-API-Key plus X-User-Id, owner-only access.\n\nWriting code comes after the API, Data model and High-level design stages, and the flows. I'll go stage by stage as quickly as you approve.",
+        "at": "2026-12-17T07:40:43.587Z"
+      },
+      {
+        "id": "mpq9omj",
+        "author": "user",
+        "text": "I answered on the board:\n• Q q_scope 'You rejected 'Retrieval scope'. What should the context call search by default?' → 'Current topic only, cross-topic on request (scope=user)'\nUpdate what these affect.",
+        "at": "2026-12-17T07:41:17.567Z"
+      },
+      {
+        "id": "mubiksc",
+        "author": "user",
+        "text": "Approved API. Go ahead with the Data model.",
+        "at": "2026-12-17T07:41:53.020Z"
+      },
+      {
+        "id": "mm2xaym",
+        "author": "claude",
+        "text": "API approved; the Data model is drafted with 10 entities, all in Postgres.\n• Source of truth (critical): Topic, Session (with a per-topic ordinal, the clock for recency), Turn (idempotent through client_turn_id).\n• Derived (lossy, can be rebuilt from turns): Memory item (type, importance, mention_count, supersession, pgvector embedding plus a full-text column, user_id copied in for cross-topic search), Memory source (citations), Entity and Memory entity (query expansion; the seed of a future knowledge graph), Topic digest (its version doubles as the in-memory cache's invalidation stamp).\n• Operations: Job, a Postgres queue claimed with SKIP LOCKED, so no Redis. One pending digest job per topic, so concurrent sessions never race on the digest. Retrieval log (signal scores for the explain endpoint, kept 30 days).\nEstimate: about 49 GB over a year at 10k users.\n\nStill open: q_deploy (service or library), plus the embedder, LLM and caller assumptions and the open decisions. Approve the Data model when it looks right, and I'll draft the High-level design.",
+        "at": "2026-12-17T07:42:59.559Z"
+      },
+      {
+        "id": "mr12yw2",
+        "author": "user",
+        "text": "Approved Data model. Go ahead with the High-level design.",
+        "at": "2026-12-17T07:43:23.026Z"
+      },
+      {
+        "id": "m208f1u",
+        "author": "claude",
+        "text": "Data model approved; the High-level design is drafted.\n• Architecture (Docker Compose): FastAPI API with an in-process cache and a local bge-small embedder, a separate worker container that calls the LLM for extraction and digests, and Postgres 16 with pgvector. No gateway, because the chatbot is the only internal caller.\n• System flows: create a topic or session, add turns, extract memories (worker), refresh the digest (optimistic version check), build the context pack, forget.\n• Journeys: user picks up a topic, user starts a topic, operator explains a miss, operator forgets a session.\n• 9 decisions, covering write-time structure, the hybrid search with RRF, the multiplicative score, the session-based recency clock, importance, Postgres only, the SKIP LOCKED queue, no gateway and exact vector scan. 7 risks, the biggest being extraction quality, Postgres as a single point of failure, and cross-user leaks.\nI assumed q_deploy = standalone service. Approve the design and I'll draft the code flows, then implement.",
+        "at": "2026-12-17T07:45:32.004Z"
+      },
+      {
+        "id": "m024k2i",
+        "author": "claude",
+        "text": "I added options 2 and 3 to Requirements: r_episode (episodes with known and missing details) and r_fallback (return the active context when nothing matches). I also recorded \"no question-indexing\" as confirmed. The board only lets each stage change after the one before it is approved, so please approve Requirements. I'll then update the API (episode type and fallback flag in the context call), the Data model (episode type, a details column) and the Design (extraction and retrieval flows, decisions), and ask you to approve each again.",
+        "at": "2026-12-17T07:52:50.021Z"
+      },
+      {
+        "id": "mtis6oa",
+        "author": "claude",
+        "text": "Requirements are approved and the API is updated. The context call now accepts the episode type and returns `slots`, a per-item `match` (direct, episode or fallback) and a top-level `fallback` flag. GET /memories can filter by status, for example to list active episodes. Please approve the API; then I'll update the Data model, and after you approve that, the Design.",
+        "at": "2026-12-17T07:53:35.978Z"
+      },
+      {
+        "id": "mhla9p4",
+        "author": "claude",
+        "text": "Auto mode is on. I approved the API, Data model and Design (with episodes and the fallback), drew about 30 code flows across the Clean Architecture folders (check is clean), approved them and created the folders. Implementation has started. Phase 1 is a Sonnet sub-agent building the domain (ranking, recency and importance, query expansion, packing, merging) and the ports. Phase 2 runs in parallel: Postgres repositories, gateways (Claude, embedder, cache), then use cases, API and worker. One thing you'll need to do: Postgres 16 runs here but has no pgvector. Please run `sudo apt install postgresql-16-pgvector` and create a database and user for the app.",
+        "at": "2026-12-17T08:00:36.704Z"
+      }
+    ],
+    "view": "chat"
+  },
+  {
+    "id": "tbkcw4z",
+    "folder": null,
+    "ref": "q_deploy",
+    "status": "open",
+    "messages": [
+      {
+        "id": "mmcfd06",
+        "author": "user",
+        "text": "are you asking weather to push to db or some database everytime we have a tunr?",
+        "at": "2026-12-17T07:33:02.788Z"
+      },
+      {
+        "id": "m8ldr49",
+        "author": "claude",
+        "text": "No, it's about packaging. Option one: the memory layer runs as its own small web service that the chatbot calls over HTTP (what's being built now). Option two: it's a Python library the chatbot imports and calls directly in its own process. On storage: every turn is saved straight away to the in-memory store when the chatbot sends it. Memory extraction runs in the background every 8 turns and when a session ends. Shall I keep the standalone service?",
+        "at": "2026-12-17T08:02:37.357Z"
+      }
+    ],
+    "view": "discovery"
+  }
+]

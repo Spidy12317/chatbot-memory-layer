@@ -1,0 +1,100 @@
+{
+  "folder": "app/domain/entities",
+  "flows": [
+    {
+      "id": "episode_text",
+      "title": "Memory model and episode text",
+      "entry": "app/domain/entities/models.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "models.MemoryItem.render_episode_text()",
+          "name": "Write an episode's searchable text from its details",
+          "desc": "Keeps the text in step with the details so keyword and meaning search find it.",
+          "inputs": [
+            [
+              "activity",
+              "str",
+              "e.g. 'bike trip'"
+            ],
+            [
+              "details",
+              "dict",
+              "known values and missing ones"
+            ]
+          ],
+          "returns": "e.g. 'Bike trip from A to B. Known: vehicle bike. Not yet known: fuel, distance.'"
+        }
+      ],
+      "refs": [
+        {
+          "title": "Entities",
+          "subtitle": "plain dataclasses, no framework imports",
+          "rows": [
+            [
+              "Topic",
+              "id, tenant_id, user_id, title, description, session_count, created_at, deleted_at",
+              "a user's subject"
+            ],
+            [
+              "Session",
+              "id, topic_id, ordinal, status(active|ended), started_at, last_turn_at, ended_at, extracted_until_seq",
+              "one conversation; ordinal is the recency clock"
+            ],
+            [
+              "Turn",
+              "id, session_id, topic_id, seq, role(user|assistant), content, client_turn_id, created_at",
+              "one message"
+            ],
+            [
+              "MemoryItem",
+              "id, topic_id, user_id, session_id, session_ordinal, type, text, slots, status(active|superseded|done|resolved), superseded_by, importance, mention_count, last_seen_ordinal, embedding, extractor_version",
+              "a distilled memory"
+            ],
+            [
+              "MemoryType",
+              "fact|decision|preference|open_question|entity|episode",
+              "enum"
+            ],
+            [
+              "Entity",
+              "id, topic_id, name, normalized, kind, aliases, last_seen_ordinal",
+              "a named thing"
+            ],
+            [
+              "Digest",
+              "topic_id, version, text, token_count, covers_until_ordinal, updated_at",
+              "rolling topic summary"
+            ],
+            [
+              "Job",
+              "id, kind(extract|digest|forget), topic_id, session_id, status, attempts, run_after, locked_until, last_error",
+              "background work"
+            ],
+            [
+              "Candidate / ScoredItem",
+              "item, ranks per search, relevance, recency, importance, final",
+              "ranking working values"
+            ],
+            [
+              "ContextPack",
+              "retrieval_id, digest, items, recent_turns, fallback, tokens_used, degraded",
+              "what retrieval returns"
+            ],
+            [
+              "Extraction",
+              "items, entities, episode_updates",
+              "what the AI returns, validated"
+            ]
+          ],
+          "id": "rvrdn1b"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    }
+  ],
+  "purpose": "Entities: business objects and invariants. Plain classes, no I/O."
+}

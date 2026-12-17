@@ -1,0 +1,929 @@
+{
+  "folder": "app/application/use_cases",
+  "flows": [
+    {
+      "id": "uc_context",
+      "title": "Build the context pack for a message",
+      "entry": "app/application/use_cases/build_context.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "BuildContext.execute()",
+          "name": "Check the topic belongs to the caller",
+          "inputs": [
+            [
+              "caller",
+              "Caller",
+              "tenant and user"
+            ],
+            [
+              "request",
+              "ContextRequest",
+              "topic, session, message, budget, scope, types"
+            ]
+          ],
+          "details": [
+            {
+              "side": "left",
+              "title": "Ownership",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Ask topic storage for the topic",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "pr9l7bm"
+                },
+                {
+                  "k": "cond",
+                  "t": "Found and owned by the caller?",
+                  "yes": [],
+                  "no": [
+                    {
+                      "k": "raise",
+                      "t": "Stop: topic not found",
+                      "id": "pcv1pem"
+                    }
+                  ],
+                  "id": "pbmlp3g"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "gather",
+          "id": "s2",
+          "module": "BuildContext.execute()",
+          "name": "Load the hot context",
+          "desc": "Digest, recent turns, active episodes and entities: cache first, Postgres on a miss.",
+          "mode": "gather",
+          "tasks": [
+            {
+              "k": "call",
+              "t": "Get the digest",
+              "link": {
+                "tab": "app/adapters/gateways",
+                "flow": "lru_cache"
+              }
+            },
+            {
+              "k": "call",
+              "t": "Get recent turns"
+            },
+            {
+              "k": "call",
+              "t": "Get active episodes and known entities"
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "QueryExpander.expand()",
+          "name": "Fill in vague follow-ups",
+          "link": {
+            "tab": "app/domain/services",
+            "flow": "expand_query"
+          }
+        },
+        {
+          "kind": "try",
+          "id": "s4",
+          "header": "Embed the expanded query",
+          "body": [
+            {
+              "kind": "step",
+              "id": "s4a",
+              "module": "Embedder.embed()",
+              "name": "Turn the query into a vector",
+              "link": {
+                "tab": "app/adapters/gateways",
+                "flow": "local_embedder"
+              }
+            }
+          ],
+          "except": {
+            "label": "EmbedderUnavailable",
+            "title": "Embedder down",
+            "items": [
+              {
+                "k": "act",
+                "t": "Search without meaning match; note 'embedder' as degraded",
+                "id": "pmsfddi"
+              }
+            ]
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s5",
+          "module": "MemoryRepository.search()",
+          "name": "Search keyword, meaning and entity matches in one trip",
+          "link": {
+            "tab": "app/adapters/repositories",
+            "flow": "pg_search"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s6",
+          "module": "Ranker.rank()",
+          "name": "Score and rank the candidates",
+          "link": {
+            "tab": "app/domain/services",
+            "flow": "rank_candidates"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s7",
+          "module": "BuildContext.execute()",
+          "name": "Use the active context if nothing matched well",
+          "details": [
+            {
+              "side": "left",
+              "title": "Fallback",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Did ranking say fallback is needed?",
+                  "yes": [
+                    {
+                      "k": "call",
+                      "t": "Ask memory storage for open episodes, open questions, recent important items",
+                      "link": {
+                        "tab": "app/adapters/repositories",
+                        "flow": "pg_search"
+                      },
+                      "id": "porb6jv"
+                    },
+                    {
+                      "k": "act",
+                      "t": "Mark them as fallback matches",
+                      "id": "p7ryv0p"
+                    }
+                  ],
+                  "no": [],
+                  "id": "pfqjfuf"
+                },
+                {
+                  "k": "act",
+                  "t": "Mark episodes hit by detail names as episode matches",
+                  "id": "p9eug1z"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s8",
+          "module": "ContextPacker.pack()",
+          "name": "Remove duplicates and fill the budget",
+          "link": {
+            "tab": "app/domain/services",
+            "flow": "pack_context"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s9",
+          "module": "BuildContext.execute()",
+          "name": "Log the retrieval in the background and send back the pack",
+          "badges": [
+            "background"
+          ],
+          "details": [
+            {
+              "side": "left",
+              "title": "Finish",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Write the retrieval log after responding",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "p9diqem"
+                },
+                {
+                  "k": "ret",
+                  "t": "Send back the context pack",
+                  "id": "pv2unmo"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s5",
+          "tone": "note",
+          "text": "scope=user widens the filter from topic to all the user's topics, current topic boosted.",
+          "id": "mj680jb"
+        },
+        {
+          "anchor": "s9",
+          "tone": "check",
+          "text": "Tests with fake ports: fallback path, embedder-down path, budget respected, other user's topic refused.",
+          "id": "mn279is"
+        }
+      ],
+      "origin": "manual",
+      "status": "in_progress"
+    },
+    {
+      "id": "uc_ingest",
+      "title": "Add turns to a session",
+      "entry": "app/application/use_cases/ingest_turns.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "IngestTurns.execute()",
+          "name": "Check the session is open and owned by the caller",
+          "details": [
+            {
+              "side": "left",
+              "title": "Checks",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Ask storage for the session and its topic",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "pd1yq95"
+                },
+                {
+                  "k": "cond",
+                  "t": "Owned by caller?",
+                  "yes": [],
+                  "no": [
+                    {
+                      "k": "raise",
+                      "t": "Stop: session not found",
+                      "id": "pl7b51j"
+                    }
+                  ],
+                  "id": "pqxcdyu"
+                },
+                {
+                  "k": "cond",
+                  "t": "Session ended?",
+                  "yes": [
+                    {
+                      "k": "raise",
+                      "t": "Stop: session is closed",
+                      "id": "pnq2k5a"
+                    }
+                  ],
+                  "no": [],
+                  "id": "plzmja8"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "TurnRepository.add_many()",
+          "name": "Save the turns, skipping ones already saved",
+          "link": {
+            "tab": "app/adapters/repositories",
+            "flow": "pg_store"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "Cache.drop_prefix()",
+          "name": "Refresh the session's recent turns in the cache",
+          "link": {
+            "tab": "app/adapters/gateways",
+            "flow": "lru_cache"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "IngestTurns.execute()",
+          "name": "Queue extraction when enough new turns built up",
+          "details": [
+            {
+              "side": "left",
+              "title": "Queue",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "8 or more turns since the last extraction?",
+                  "yes": [
+                    {
+                      "k": "call",
+                      "t": "Queue an extraction job for the topic",
+                      "link": {
+                        "tab": "app/adapters/repositories",
+                        "flow": "pg_jobs"
+                      },
+                      "id": "p0rsrsl"
+                    }
+                  ],
+                  "no": [],
+                  "id": "pdrhhby"
+                },
+                {
+                  "k": "ret",
+                  "t": "Send back the turn ids and numbers",
+                  "id": "pfg9hih"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "origin": "manual",
+      "status": "in_progress"
+    },
+    {
+      "id": "uc_extract",
+      "title": "Distil turns into memory items (worker job)",
+      "entry": "app/application/use_cases/extract_memories.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "ExtractMemories.execute()",
+          "name": "Load new turns and what the topic already knows",
+          "details": [
+            {
+              "side": "left",
+              "title": "Load",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Get turns not yet extracted for each session in the job",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "pvjvcua"
+                },
+                {
+                  "k": "call",
+                  "t": "Get active items, episodes and entities",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_search"
+                  },
+                  "id": "pxq3b5d"
+                },
+                {
+                  "k": "cond",
+                  "t": "Any new turns?",
+                  "yes": [],
+                  "no": [
+                    {
+                      "k": "ret",
+                      "t": "Send back: nothing to do",
+                      "id": "po030ne"
+                    }
+                  ],
+                  "id": "pqlob00"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "MemoryExtractor.extract()",
+          "name": "Ask the AI to extract memories",
+          "link": {
+            "tab": "app/adapters/gateways",
+            "flow": "claude_extractor"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "MemoryMerger.merge()",
+          "name": "Merge the result into the topic's memory",
+          "link": {
+            "tab": "app/domain/services",
+            "flow": "merge_extraction"
+          }
+        },
+        {
+          "kind": "try",
+          "id": "s4",
+          "header": "Embed new and changed item texts",
+          "body": [
+            {
+              "kind": "step",
+              "id": "s4a",
+              "module": "Embedder.embed()",
+              "name": "Turn item texts into vectors",
+              "link": {
+                "tab": "app/adapters/gateways",
+                "flow": "local_embedder"
+              }
+            }
+          ],
+          "except": {
+            "label": "EmbedderUnavailable",
+            "title": "Embedder down",
+            "items": [
+              {
+                "k": "act",
+                "t": "Save without vectors; a later job fills them in",
+                "id": "pb75cyo"
+              }
+            ]
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s5",
+          "module": "MemoryRepository.apply()",
+          "name": "Save everything in one transaction",
+          "desc": "Also moves the session's 'extracted up to' marker.",
+          "link": {
+            "tab": "app/adapters/repositories",
+            "flow": "pg_store"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s6",
+          "module": "JobQueue.enqueue()",
+          "name": "Queue a digest refresh for the topic",
+          "link": {
+            "tab": "app/adapters/repositories",
+            "flow": "pg_jobs"
+          }
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s2",
+          "tone": "note",
+          "text": "If the AI fails or returns invalid data, the error goes up to the worker, which retries the job later.",
+          "id": "mjujb50"
+        }
+      ],
+      "origin": "manual",
+      "status": "in_progress"
+    },
+    {
+      "id": "uc_digest",
+      "title": "Refresh the topic digest (worker job)",
+      "entry": "app/application/use_cases/refresh_digest.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "RefreshDigest.execute()",
+          "name": "Load the digest and items changed since it",
+          "details": [
+            {
+              "side": "left",
+              "title": "Load",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Get the current digest and its version",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "pj8hxwh"
+                },
+                {
+                  "k": "call",
+                  "t": "Get items changed since the digest was written",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_search"
+                  },
+                  "id": "p820m69"
+                },
+                {
+                  "k": "cond",
+                  "t": "Anything changed?",
+                  "yes": [],
+                  "no": [
+                    {
+                      "k": "ret",
+                      "t": "Send back: nothing to do",
+                      "id": "plkwng1"
+                    }
+                  ],
+                  "id": "ppujw0p"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "DigestWriter.fold()",
+          "name": "Ask the AI to fold the changes into the digest",
+          "link": {
+            "tab": "app/adapters/gateways",
+            "flow": "claude_digest"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "DigestRepository.save_if_version()",
+          "name": "Save only if nobody updated it meanwhile",
+          "desc": "Two sessions in one topic can't overwrite each other's digest.",
+          "details": [
+            {
+              "side": "left",
+              "title": "Save",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Save with the version we read",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "p4s2hbv"
+                },
+                {
+                  "k": "cond",
+                  "t": "Was the version still the same?",
+                  "yes": [
+                    {
+                      "k": "call",
+                      "t": "Drop the topic's cached digest",
+                      "link": {
+                        "tab": "app/adapters/gateways",
+                        "flow": "lru_cache"
+                      },
+                      "id": "pmtyc2m"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "call",
+                      "t": "Queue the digest job again",
+                      "link": {
+                        "tab": "app/adapters/repositories",
+                        "flow": "pg_jobs"
+                      },
+                      "id": "puo1zmi"
+                    }
+                  ],
+                  "id": "piivbff"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "origin": "manual",
+      "status": "in_progress"
+    },
+    {
+      "id": "uc_topics",
+      "title": "Create topics, start and end sessions",
+      "entry": "app/application/use_cases/topics.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "TopicService.create_topic()",
+          "name": "Create a topic for the caller",
+          "link": {
+            "tab": "app/adapters/repositories",
+            "flow": "pg_store"
+          },
+          "returns": "the new topic"
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "TopicService.get_topic()",
+          "name": "Get a topic with its sessions",
+          "details": [
+            {
+              "side": "left",
+              "title": "Get",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Ask storage for topic and sessions",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "p8z6egc"
+                },
+                {
+                  "k": "cond",
+                  "t": "Owned by caller?",
+                  "yes": [
+                    {
+                      "k": "ret",
+                      "t": "Send back the topic",
+                      "id": "ph8u76b"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "raise",
+                      "t": "Stop: topic not found",
+                      "id": "po2xmm6"
+                    }
+                  ],
+                  "id": "p5e3fv8"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "TopicService.start_session()",
+          "name": "Start a session with the next number in the topic",
+          "desc": "The number comes from one atomic update, safe when sessions start at once.",
+          "details": [
+            {
+              "side": "left",
+              "title": "Start",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Check ownership and take the next session number",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "py4a08i"
+                },
+                {
+                  "k": "call",
+                  "t": "Warm the cache with the topic digest",
+                  "link": {
+                    "tab": "app/adapters/gateways",
+                    "flow": "lru_cache"
+                  },
+                  "id": "pzhjor8"
+                },
+                {
+                  "k": "ret",
+                  "t": "Send back the session",
+                  "id": "p7ocz7h"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "TopicService.end_session()",
+          "name": "End a session and queue its final extraction",
+          "details": [
+            {
+              "side": "left",
+              "title": "End",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Mark the session ended",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "peo8iny"
+                },
+                {
+                  "k": "call",
+                  "t": "Queue an extraction job",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_jobs"
+                  },
+                  "id": "p39qbqy"
+                },
+                {
+                  "k": "ret",
+                  "t": "Send back the job id",
+                  "id": "peyc347"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s5",
+          "module": "TopicService.close_idle_sessions()",
+          "name": "End sessions idle for 30 minutes and queue their extraction",
+          "desc": "Called by the worker each loop, so sessions the chatbot never closes still get extracted.",
+          "details": [
+            {
+              "side": "left",
+              "title": "Idle",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Mark idle sessions ended",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "puy4an5"
+                },
+                {
+                  "k": "loop",
+                  "t": "For each session just ended",
+                  "body": [
+                    {
+                      "k": "call",
+                      "t": "Queue an extraction job",
+                      "link": {
+                        "tab": "app/adapters/repositories",
+                        "flow": "pg_jobs"
+                      },
+                      "id": "p5l6vm8"
+                    }
+                  ],
+                  "id": "pbrt2cb"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s4",
+          "tone": "note",
+          "text": "The worker also ends sessions idle for 30 minutes (see the worker loop).",
+          "id": "mpmghhh"
+        }
+      ],
+      "origin": "manual",
+      "status": "in_progress"
+    },
+    {
+      "id": "uc_forget",
+      "title": "Forget a session or topic",
+      "entry": "app/application/use_cases/forget.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "ForgetData.request()",
+          "name": "Hide it from retrieval at once and queue the purge",
+          "details": [
+            {
+              "side": "left",
+              "title": "Request",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Check ownership and mark deleted",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "pv88j0k"
+                },
+                {
+                  "k": "call",
+                  "t": "Drop the topic's cache entries",
+                  "link": {
+                    "tab": "app/adapters/gateways",
+                    "flow": "lru_cache"
+                  },
+                  "id": "psnopz2"
+                },
+                {
+                  "k": "call",
+                  "t": "Queue a forget job",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_jobs"
+                  },
+                  "id": "povuhtb"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "ForgetData.purge()",
+          "name": "Remove everything derived from it (worker job)",
+          "details": [
+            {
+              "side": "left",
+              "title": "Purge",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Delete turns, items, sources, entities, logs",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "pjwubtk"
+                },
+                {
+                  "k": "cond",
+                  "t": "Was it a single session?",
+                  "yes": [
+                    {
+                      "k": "act",
+                      "t": "Reset the digest so it is rebuilt from what remains",
+                      "id": "pezfqom"
+                    },
+                    {
+                      "k": "call",
+                      "t": "Queue a digest refresh",
+                      "link": {
+                        "tab": "app/adapters/repositories",
+                        "flow": "pg_jobs"
+                      },
+                      "id": "pkk4stp"
+                    }
+                  ],
+                  "no": [],
+                  "id": "p812a4v"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "origin": "manual",
+      "status": "in_progress"
+    },
+    {
+      "id": "uc_inspect",
+      "title": "Inspect digest, memories and past retrievals",
+      "entry": "app/application/use_cases/inspect.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "InspectMemory.digest()",
+          "name": "Read a topic's digest",
+          "link": {
+            "tab": "app/adapters/repositories",
+            "flow": "pg_store"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "InspectMemory.memories()",
+          "name": "List a topic's memories by type or status",
+          "link": {
+            "tab": "app/adapters/repositories",
+            "flow": "pg_search"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "InspectMemory.retrieval()",
+          "name": "Explain a past retrieval",
+          "link": {
+            "tab": "app/adapters/repositories",
+            "flow": "pg_store"
+          }
+        }
+      ],
+      "origin": "manual",
+      "status": "in_progress"
+    }
+  ],
+  "purpose": "One class per use case (interactor). Talks to the outside only through ports."
+}

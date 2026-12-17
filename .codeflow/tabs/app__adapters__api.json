@@ -1,0 +1,382 @@
+{
+  "folder": "app/adapters/api",
+  "flows": [
+    {
+      "id": "api_context",
+      "title": "POST /v1/topics/{topic_id}/context",
+      "entry": "app/adapters/api/routes_context.py:1",
+      "change": "new",
+      "entrypoint": true,
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "deps.require_caller()",
+          "name": "Check the service key and read the user id",
+          "link": {
+            "tab": "app/adapters/api",
+            "flow": "api_auth"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "routes_context.get_context()",
+          "name": "Validate the request",
+          "inputs": [
+            [
+              "session_id",
+              "uuid",
+              ""
+            ],
+            [
+              "query",
+              "str",
+              "1–4000 chars"
+            ],
+            [
+              "recent_turns",
+              "int",
+              "default 6"
+            ],
+            [
+              "token_budget",
+              "int",
+              "default 1500, 200–8000"
+            ],
+            [
+              "scope",
+              "topic|user",
+              "default topic"
+            ],
+            [
+              "types",
+              "list",
+              "optional"
+            ],
+            [
+              "explain",
+              "bool",
+              ""
+            ]
+          ]
+        },
+        {
+          "kind": "try",
+          "id": "s3",
+          "header": "Build the context",
+          "body": [
+            {
+              "kind": "step",
+              "id": "s3a",
+              "module": "BuildContext.execute()",
+              "name": "Build the context pack",
+              "link": {
+                "tab": "app/application/use_cases",
+                "flow": "uc_context"
+              }
+            }
+          ],
+          "except": {
+            "label": "NotFound",
+            "title": "Not the caller's topic",
+            "items": [
+              {
+                "k": "ret",
+                "t": "Send back 404",
+                "id": "pqauc66"
+              }
+            ]
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "routes_context.get_context()",
+          "name": "Send back the context pack",
+          "returns": "200 with digest, items, recent turns, fallback flag, degraded list"
+        }
+      ],
+      "origin": "manual",
+      "status": "approved"
+    },
+    {
+      "id": "api_auth",
+      "title": "Check who is calling",
+      "entry": "app/adapters/api/deps.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "deps.require_caller()",
+          "name": "Check the service key and user id",
+          "desc": "Every route except health uses it.",
+          "details": [
+            {
+              "side": "left",
+              "title": "Check",
+              "items": [
+                {
+                  "k": "cond",
+                  "t": "Does X-API-Key match a configured key?",
+                  "yes": [],
+                  "no": [
+                    {
+                      "k": "raise",
+                      "t": "Stop: 401 bad key",
+                      "id": "pucqz0l"
+                    }
+                  ],
+                  "id": "pzmdqwp"
+                },
+                {
+                  "k": "cond",
+                  "t": "Is X-User-Id present?",
+                  "yes": [
+                    {
+                      "k": "ret",
+                      "t": "Send back the caller (tenant from the key, user id)",
+                      "id": "p3ze65j"
+                    }
+                  ],
+                  "no": [
+                    {
+                      "k": "raise",
+                      "t": "Stop: 400 missing user",
+                      "id": "ppo218w"
+                    }
+                  ],
+                  "id": "p1cvx34"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "deps.require_operator()",
+          "name": "Check the operator key for explain routes"
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "deps.get_container()",
+          "name": "Hand routes the wired use cases",
+          "link": {
+            "tab": "app/infrastructure",
+            "flow": "container"
+          }
+        }
+      ],
+      "refs": [
+        {
+          "title": "Settings",
+          "rows": [
+            [
+              "API_KEYS",
+              "str",
+              "comma list of key=tenant pairs; required"
+            ],
+            [
+              "OPERATOR_KEYS",
+              "str",
+              "comma list; explain routes refused when empty"
+            ]
+          ],
+          "id": "ri1pwqw"
+        }
+      ],
+      "origin": "manual",
+      "status": "approved"
+    },
+    {
+      "id": "api_topics",
+      "title": "Topic and session routes",
+      "entry": "app/adapters/api/routes_topics.py:1",
+      "change": "new",
+      "entrypoint": true,
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s0",
+          "module": "deps.require_caller()",
+          "name": "Check who is calling",
+          "link": {
+            "tab": "app/adapters/api",
+            "flow": "api_auth"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "POST /v1/topics",
+          "name": "Create a topic",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_topics"
+          },
+          "returns": "201 topic id"
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "GET /v1/topics/{topic_id}",
+          "name": "Get a topic with its sessions",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_topics"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "POST /v1/topics/{topic_id}/sessions",
+          "name": "Start a session",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_topics"
+          },
+          "returns": "201 session id"
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "POST /v1/sessions/{session_id}/end",
+          "name": "End a session",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_topics"
+          },
+          "returns": "202 job id"
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s2",
+          "tone": "note",
+          "text": "A NotFound from any use case becomes 404 through one shared error handler in the app.",
+          "id": "mrh65ow"
+        }
+      ],
+      "origin": "manual",
+      "status": "approved"
+    },
+    {
+      "id": "api_turns",
+      "title": "POST /v1/sessions/{session_id}/turns",
+      "entry": "app/adapters/api/routes_turns.py:1",
+      "change": "new",
+      "entrypoint": true,
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s0",
+          "module": "deps.require_caller()",
+          "name": "Check who is calling",
+          "link": {
+            "tab": "app/adapters/api",
+            "flow": "api_auth"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "routes_turns.add_turns()",
+          "name": "Validate up to 50 turns",
+          "inputs": [
+            [
+              "turns",
+              "list",
+              "role, content, ts?, client_turn_id?"
+            ]
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "IngestTurns.execute()",
+          "name": "Save the turns",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_ingest"
+          },
+          "returns": "201 turn ids; 409 if the session is closed"
+        }
+      ],
+      "origin": "manual",
+      "status": "approved"
+    },
+    {
+      "id": "api_inspect",
+      "title": "Inspect and forget routes",
+      "entry": "app/adapters/api/routes_inspect.py:1",
+      "change": "new",
+      "entrypoint": true,
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s0",
+          "module": "deps.require_caller() / require_operator()",
+          "name": "Check who is calling",
+          "link": {
+            "tab": "app/adapters/api",
+            "flow": "api_auth"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "GET /v1/topics/{topic_id}/digest",
+          "name": "Read a topic's digest",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_inspect"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "GET /v1/topics/{topic_id}/memories",
+          "name": "List a topic's memories",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_inspect"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "GET /v1/retrievals/{retrieval_id}",
+          "name": "Explain a past retrieval (operator key)",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_inspect"
+          }
+        },
+        {
+          "kind": "step",
+          "id": "s4",
+          "module": "DELETE /v1/sessions/{id} and /v1/topics/{id}",
+          "name": "Forget a session or topic",
+          "link": {
+            "tab": "app/application/use_cases",
+            "flow": "uc_forget"
+          },
+          "returns": "202"
+        },
+        {
+          "kind": "step",
+          "id": "s5",
+          "module": "GET /healthz",
+          "name": "Report database, embedder and queue health",
+          "desc": "No key needed."
+        }
+      ],
+      "origin": "manual",
+      "status": "approved"
+    }
+  ],
+  "purpose": "Controllers / route handlers: turn requests into use-case calls. Flows for HTTP endpoints live here."
+}

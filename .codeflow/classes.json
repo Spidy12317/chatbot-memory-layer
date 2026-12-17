@@ -1,0 +1,74 @@
+{
+  "generatedAt": "2026-12-17T08:00:19.616Z",
+  "layers": {
+    "domain": [
+      "app/domain/entities",
+      "app/domain/services"
+    ],
+    "application": [
+      "app/application/use_cases",
+      "app/application/ports"
+    ],
+    "adapters": [
+      "app/adapters/api",
+      "app/adapters/repositories",
+      "app/adapters/gateways"
+    ],
+    "infrastructure": [
+      "app/infrastructure"
+    ]
+  },
+  "classes": [],
+  "modules": [
+    {
+      "module": "app.adapters.api",
+      "file": "app/adapters/api/__init__.py",
+      "folder": "app/adapters/api",
+      "imports": []
+    },
+    {
+      "module": "app.adapters.gateways",
+      "file": "app/adapters/gateways/__init__.py",
+      "folder": "app/adapters/gateways",
+      "imports": []
+    },
+    {
+      "module": "app.adapters.repositories",
+      "file": "app/adapters/repositories/__init__.py",
+      "folder": "app/adapters/repositories",
+      "imports": []
+    },
+    {
+      "module": "app.application.ports",
+      "file": "app/application/ports/__init__.py",
+      "folder": "app/application/ports",
+      "imports": []
+    },
+    {
+      "module": "app.application.use_cases",
+      "file": "app/application/use_cases/__init__.py",
+      "folder": "app/application/use_cases",
+      "imports": []
+    },
+    {
+      "module": "app.domain.entities",
+      "file": "app/domain/entities/__init__.py",
+      "folder": "app/domain/entities",
+      "imports": []
+    },
+    {
+      "module": "app.domain.services",
+      "file": "app/domain/services/__init__.py",
+      "folder": "app/domain/services",
+      "imports": []
+    },
+    {
+      "module": "app.infrastructure",
+      "file": "app/infrastructure/__init__.py",
+      "folder": "app/infrastructure",
+      "imports": []
+    }
+  ],
+  "findings": [],
+  "warnings": []
+}

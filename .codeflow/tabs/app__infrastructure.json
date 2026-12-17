@@ -1,0 +1,516 @@
+{
+  "folder": "app/infrastructure",
+  "flows": [
+    {
+      "id": "container",
+      "title": "Wire everything together",
+      "entry": "app/infrastructure/container.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "settings.Settings",
+          "name": "Read settings from the environment",
+          "details": [
+            {
+              "side": "left",
+              "title": "Settings",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Read keys, model names, limits",
+                  "id": "pcj34zj"
+                },
+                {
+                  "k": "cond",
+                  "t": "Is API_KEYS missing?",
+                  "yes": [
+                    {
+                      "k": "raise",
+                      "t": "Stop: required setting missing",
+                      "id": "pveu7yo"
+                    }
+                  ],
+                  "no": [],
+                  "id": "pfbsrdf"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "container.build_container()",
+          "name": "Create the adapters",
+          "details": [
+            {
+              "side": "left",
+              "title": "Adapters",
+              "items": [
+                {
+                  "k": "act",
+                  "t": "Create the shared in-memory database",
+                  "id": "pgviozj"
+                },
+                {
+                  "k": "call",
+                  "t": "Create the in-memory stores",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_store"
+                  },
+                  "id": "p4g426o"
+                },
+                {
+                  "k": "call",
+                  "t": "Create the memory search store",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_search"
+                  },
+                  "id": "pms83wf"
+                },
+                {
+                  "k": "call",
+                  "t": "Create the job queue",
+                  "link": {
+                    "tab": "app/adapters/repositories",
+                    "flow": "pg_jobs"
+                  },
+                  "id": "pmtdfuk"
+                },
+                {
+                  "k": "call",
+                  "t": "Create the embedder",
+                  "link": {
+                    "tab": "app/adapters/gateways",
+                    "flow": "local_embedder"
+                  },
+                  "id": "pqk7jgs"
+                },
+                {
+                  "k": "call",
+                  "t": "Create the cache",
+                  "link": {
+                    "tab": "app/adapters/gateways",
+                    "flow": "lru_cache"
+                  },
+                  "id": "ppddr8z"
+                },
+                {
+                  "k": "call",
+                  "t": "Create the Claude extractor and digest writer (worker only)",
+                  "link": {
+                    "tab": "app/adapters/gateways",
+                    "flow": "claude_extractor"
+                  },
+                  "id": "pgv67mc"
+                },
+                {
+                  "k": "call",
+                  "t": "Create the digest writer",
+                  "link": {
+                    "tab": "app/adapters/gateways",
+                    "flow": "claude_digest"
+                  },
+                  "id": "pitf9gq"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s3",
+          "module": "container.build_container()",
+          "name": "Create the use cases with their ports",
+          "details": [
+            {
+              "side": "left",
+              "title": "Use cases",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Topics and sessions",
+                  "link": {
+                    "tab": "app/application/use_cases",
+                    "flow": "uc_topics"
+                  },
+                  "id": "pkipqa0"
+                },
+                {
+                  "k": "call",
+                  "t": "Add turns",
+                  "link": {
+                    "tab": "app/application/use_cases",
+                    "flow": "uc_ingest"
+                  },
+                  "id": "p8o35f3"
+                },
+                {
+                  "k": "call",
+                  "t": "Build context",
+                  "link": {
+                    "tab": "app/application/use_cases",
+                    "flow": "uc_context"
+                  },
+                  "id": "pgiksha"
+                },
+                {
+                  "k": "call",
+                  "t": "Extract memories",
+                  "link": {
+                    "tab": "app/application/use_cases",
+                    "flow": "uc_extract"
+                  },
+                  "id": "phxytve"
+                },
+                {
+                  "k": "call",
+                  "t": "Refresh digest",
+                  "link": {
+                    "tab": "app/application/use_cases",
+                    "flow": "uc_digest"
+                  },
+                  "id": "pgtlmis"
+                },
+                {
+                  "k": "call",
+                  "t": "Forget",
+                  "link": {
+                    "tab": "app/application/use_cases",
+                    "flow": "uc_forget"
+                  },
+                  "id": "piy6399"
+                },
+                {
+                  "k": "call",
+                  "t": "Inspect",
+                  "link": {
+                    "tab": "app/application/use_cases",
+                    "flow": "uc_inspect"
+                  },
+                  "id": "pnafhtn"
+                },
+                {
+                  "k": "call",
+                  "t": "All of them typed against the ports",
+                  "link": {
+                    "tab": "app/application/ports",
+                    "flow": "ports"
+                  },
+                  "id": "p6su0w9"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "refs": [
+        {
+          "title": "Settings (env)",
+          "rows": [
+            [
+              "API_KEYS / OPERATOR_KEYS",
+              "str",
+              "see api_auth; API_KEYS required"
+            ],
+            [
+              "EXTRACTION_MODEL / DIGEST_MODEL",
+              "str",
+              "default claude-opus-5-5"
+            ],
+            [
+              "EMBED_MODEL / EMBED_ENABLED",
+              "str / bool",
+              "bge-small; true"
+            ],
+            [
+              "EXTRACT_EVERY_N_TURNS",
+              "int",
+              "8"
+            ],
+            [
+              "SESSION_IDLE_MINUTES",
+              "int",
+              "30"
+            ],
+            [
+              "CACHE_MAX_ENTRIES / CACHE_TTL_SECONDS",
+              "int",
+              "10000 / 60"
+            ]
+          ],
+          "id": "rsk71m7"
+        }
+      ],
+      "origin": "manual",
+      "status": "approved"
+    },
+    {
+      "id": "app_main",
+      "title": "Start the API and the in-process worker",
+      "entry": "app/infrastructure/main.py:1",
+      "change": "new",
+      "entrypoint": true,
+      "status": "approved",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "main.create_app()",
+          "name": "Create the web app and register routes",
+          "details": [
+            {
+              "side": "left",
+              "title": "Routes",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Add topic and session routes",
+                  "link": {
+                    "tab": "app/adapters/api",
+                    "flow": "api_topics"
+                  },
+                  "id": "p7uc2y4"
+                },
+                {
+                  "k": "call",
+                  "t": "Add turn routes",
+                  "link": {
+                    "tab": "app/adapters/api",
+                    "flow": "api_turns"
+                  },
+                  "id": "pxkbwly"
+                },
+                {
+                  "k": "call",
+                  "t": "Add the context route",
+                  "link": {
+                    "tab": "app/adapters/api",
+                    "flow": "api_context"
+                  },
+                  "id": "pno1hca"
+                },
+                {
+                  "k": "call",
+                  "t": "Add inspect, forget and health routes",
+                  "link": {
+                    "tab": "app/adapters/api",
+                    "flow": "api_inspect"
+                  },
+                  "id": "pbg35z8"
+                },
+                {
+                  "k": "act",
+                  "t": "Turn 'not found' into 404 and 'session closed' into 409",
+                  "id": "p8kcf9r"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "step",
+          "id": "s2",
+          "module": "main.lifespan()",
+          "name": "On startup, build the container and start the worker",
+          "details": [
+            {
+              "side": "left",
+              "title": "Startup",
+              "items": [
+                {
+                  "k": "call",
+                  "t": "Build the container (in-memory store)",
+                  "link": {
+                    "tab": "app/infrastructure",
+                    "flow": "container"
+                  },
+                  "id": "pgnp37r"
+                },
+                {
+                  "k": "call",
+                  "t": "Start the worker as a background task",
+                  "link": {
+                    "tab": "app/infrastructure",
+                    "flow": "worker_main"
+                  },
+                  "id": "p8kkwyc"
+                },
+                {
+                  "k": "act",
+                  "t": "On shutdown, stop the worker",
+                  "id": "p2ebl1t"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s1",
+          "tone": "note",
+          "text": "Run: uvicorn app.infrastructure.main:app --port 8000 (one worker process: the store lives in it).",
+          "id": "m9b630h"
+        }
+      ],
+      "origin": "manual"
+    },
+    {
+      "id": "worker_main",
+      "title": "Run the background worker (in-process task)",
+      "entry": "app/infrastructure/worker.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "worker.Worker.__init__()",
+          "name": "Receive the shared container from the app",
+          "link": {
+            "tab": "app/infrastructure",
+            "flow": "container"
+          }
+        },
+        {
+          "kind": "loop",
+          "id": "s2",
+          "header": "Until stopped",
+          "body": [
+            {
+              "kind": "step",
+              "id": "s2a",
+              "module": "worker.run_once()",
+              "name": "Close sessions idle for 30 minutes and queue their extraction",
+              "link": {
+                "tab": "app/application/use_cases",
+                "flow": "uc_topics"
+              }
+            },
+            {
+              "kind": "step",
+              "id": "s2b",
+              "module": "JobQueue.claim()",
+              "name": "Claim the next job",
+              "link": {
+                "tab": "app/adapters/repositories",
+                "flow": "pg_jobs"
+              }
+            },
+            {
+              "kind": "try",
+              "id": "s2c",
+              "header": "Run the job",
+              "body": [
+                {
+                  "kind": "step",
+                  "id": "s2d",
+                  "module": "worker.dispatch()",
+                  "name": "Run the job by its kind",
+                  "details": [
+                    {
+                      "side": "left",
+                      "title": "Dispatch",
+                      "items": [
+                        {
+                          "k": "cond",
+                          "t": "Extraction job?",
+                          "yes": [
+                            {
+                              "k": "call",
+                              "t": "Extract memories",
+                              "link": {
+                                "tab": "app/application/use_cases",
+                                "flow": "uc_extract"
+                              },
+                              "id": "pnabtkk"
+                            }
+                          ],
+                          "no": [
+                            {
+                              "k": "cond",
+                              "t": "Digest job?",
+                              "yes": [
+                                {
+                                  "k": "call",
+                                  "t": "Refresh the digest",
+                                  "link": {
+                                    "tab": "app/application/use_cases",
+                                    "flow": "uc_digest"
+                                  },
+                                  "id": "pp5psg4"
+                                }
+                              ],
+                              "no": [
+                                {
+                                  "k": "call",
+                                  "t": "Purge forgotten data",
+                                  "link": {
+                                    "tab": "app/application/use_cases",
+                                    "flow": "uc_forget"
+                                  },
+                                  "id": "p8z4hcz"
+                                }
+                              ],
+                              "id": "pq0ni04"
+                            }
+                          ],
+                          "id": "p9zv4m4"
+                        },
+                        {
+                          "k": "call",
+                          "t": "Mark the job done",
+                          "link": {
+                            "tab": "app/adapters/repositories",
+                            "flow": "pg_jobs"
+                          },
+                          "id": "p2hy503"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "except": {
+                "label": "Exception",
+                "title": "Job failed",
+                "items": [
+                  {
+                    "k": "call",
+                    "t": "Schedule a retry with the error",
+                    "link": {
+                      "tab": "app/adapters/repositories",
+                      "flow": "pg_jobs"
+                    },
+                    "id": "pbmch08"
+                  }
+                ]
+              }
+            },
+            {
+              "kind": "step",
+              "id": "s2e",
+              "module": "worker.main()",
+              "name": "Wait until a job is queued or one second passes"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        {
+          "anchor": "s2",
+          "tone": "note",
+          "text": "Run: python -m app.infrastructure.worker. Several workers can run side by side.",
+          "id": "mxo8fw4"
+        }
+      ],
+      "origin": "manual",
+      "status": "approved"
+    }
+  ],
+  "purpose": "Framework setup, DB engine, config and the composition root (main.py) that wires adapters into use cases."
+}

@@ -1,0 +1,2281 @@
+{
+  "visible": true,
+  "status": "approved",
+  "title": "Chatbot memory layer (retrieval)",
+  "goal": "Give a chatbot long-term memory within a topic: when a new or ongoing session in a topic receives a message, quickly fetch the relevant facts, decisions and open threads from that topic's earlier sessions, even though conversations carry no explicit keys to look things up by. Focus is retrieval only, not answer generation.",
+  "actors": [
+    {
+      "id": "a_bot",
+      "name": "Chatbot service",
+      "desc": "Calls the memory layer: sends turns in, asks for context before generating a reply",
+      "kind": "system"
+    },
+    {
+      "id": "a_user",
+      "name": "Conversation user",
+      "desc": "Chats with the bot over many sessions in a topic; never calls the memory layer directly",
+      "kind": "person"
+    },
+    {
+      "id": "a_ops",
+      "name": "Operator",
+      "desc": "Runs the service, inspects what was retrieved and why, deletes data on request",
+      "kind": "person"
+    },
+    {
+      "id": "a_llm",
+      "name": "LLM / embedding provider",
+      "desc": "Used off the hot path to extract memories and embed text",
+      "kind": "system"
+    }
+  ],
+  "requirements": [
+    {
+      "kind": "functional",
+      "priority": "must",
+      "id": "r_hier",
+      "text": "Organise memory as Topic → Sessions → Turns; every stored item knows its topic, session and source turns",
+      "latencyMs": 50
+    },
+    {
+      "kind": "functional",
+      "priority": "must",
+      "id": "r_ingest",
+      "text": "Append the turns of the current session as they happen (cheap write, no LLM on this path)",
+      "latencyMs": 50
+    },
+    {
+      "kind": "functional",
+      "priority": "must",
+      "id": "r_extract",
+      "text": "In the background, distil turns into memory items (facts, decisions, preferences, open questions, named things) with an importance score",
+      "latencyMs": 3000
+    },
+    {
+      "kind": "functional",
+      "priority": "must",
+      "id": "r_digest",
+      "text": "Keep a precomputed topic digest (rolling summary of all earlier sessions) that loads instantly when a session starts",
+      "latencyMs": 50
+    },
+    {
+      "kind": "functional",
+      "priority": "must",
+      "id": "r_retrieve",
+      "text": "Given the user's message and the last few turns, return the most relevant memory items from earlier sessions of the same topic",
+      "latencyMs": 150
+    },
+    {
+      "kind": "functional",
+      "priority": "must",
+      "id": "r_rank",
+      "text": "Rank with several signals at once: keyword match, meaning match, recency, importance; remove near-duplicates",
+      "latencyMs": 100
+    },
+    {
+      "kind": "functional",
+      "priority": "must",
+      "id": "r_pack",
+      "text": "Return a context pack that fits a token budget: digest + ranked items + recent in-session turns, each with its source session/turn",
+      "latencyMs": 20
+    },
+    {
+      "kind": "functional",
+      "priority": "should",
+      "id": "r_rewrite",
+      "text": "Resolve vague follow-ups (\"what about that one?\") by expanding the query with entities from recent turns before searching",
+      "latencyMs": 30
+    },
+    {
+      "kind": "functional",
+      "priority": "should",
+      "id": "r_supersede",
+      "text": "When a later session changes a fact or decision, the newer item supersedes the older one in results"
+    },
+    {
+      "kind": "functional",
+      "priority": "should",
+      "id": "r_degrade",
+      "text": "Degrade gracefully: if the embedder, cache or extractor is down, still return digest + keyword results instead of failing",
+      "latencyMs": 150
+    },
+    {
+      "kind": "functional",
+      "priority": "should",
+      "id": "r_explain",
+      "text": "Explain a retrieval: which items, which scores, why (for tuning and debugging)",
+      "latencyMs": 500
+    },
+    {
+      "kind": "functional",
+      "priority": "should",
+      "id": "r_forget",
+      "text": "Delete a session or a whole topic, including derived items, embeddings and digest",
+      "latencyMs": 1000
+    },
+    {
+      "kind": "functional",
+      "priority": "could",
+      "id": "r_xtopic",
+      "text": "Optionally pull memories from other topics of the same user when clearly related",
+      "latencyMs": 300
+    },
+    {
+      "kind": "functional",
+      "priority": "should",
+      "id": "r_episode",
+      "text": "Track ongoing activities as episodes (e.g. a trip: vehicle, from, to) with known and still-unknown details, so follow-ups that share no words with the original message (\"how much fuel did I spend?\") still find it",
+      "latencyMs": 150
+    },
+    {
+      "kind": "functional",
+      "priority": "should",
+      "id": "r_fallback",
+      "text": "When nothing matches well, return the topic's active context instead (open episodes, open questions, most recent important items), flagged as fallback",
+      "latencyMs": 150
+    }
+  ],
+  "assumptions": [
+    {
+      "id": "as_stack",
+      "text": "Python + FastAPI service; Postgres 16 with pgvector and built-in full-text search as the single store; no Redis: hot data (topic digests, recent turns, query embeddings) lives in an in-process in-memory cache (bounded LRU with TTL), rebuilt from Postgres on a miss",
+      "status": "confirmed",
+      "note": "User: keep Python, FastAPI, Postgres; drop Redis, use an in-memory store for now"
+    },
+    {
+      "id": "as_embed",
+      "text": "A small local embedding model (e.g. bge-small / MiniLM class, ~384 dims) runs in-process; embedding one query takes ~5–15 ms on CPU",
+      "status": "open"
+    },
+    {
+      "id": "as_llm",
+      "text": "An LLM is available for background extraction and digest updates; its latency and occasional failure are acceptable there",
+      "status": "open"
+    },
+    {
+      "id": "as_caller",
+      "text": "The chatbot always passes tenant, user, topic and session ids on every call",
+      "status": "open"
+    }
+  ],
+  "appDecisions": [
+    {
+      "id": "d_items",
+      "title": "Unit of memory",
+      "choice": "Typed memory items (fact, decision, preference, open question, entity) distilled from turns, not raw transcript chunks; raw turns are kept as the source and for citations",
+      "why": "Gives conversations the keys they lack: types, entities and importance to filter and rank on",
+      "stage": "requirements",
+      "source": "claude",
+      "status": "open"
+    },
+    {
+      "id": "d_tiers",
+      "title": "Three memory tiers",
+      "choice": "1) working memory: last N turns of this session; 2) topic digest: precomputed summary of earlier sessions; 3) searchable items from earlier sessions",
+      "why": "Tiers 1–2 are key lookups (~1 ms); only tier 3 needs search, so most of the context is free",
+      "stage": "requirements",
+      "source": "claude",
+      "status": "confirmed"
+    },
+    {
+      "id": "d_async",
+      "title": "Write path is asynchronous",
+      "choice": "Ingest stores the turn and enqueues; extraction, embedding and digest refresh run in a worker",
+      "why": "Keeps ingest and retrieval fast; extraction failures never block the chat",
+      "stage": "requirements",
+      "source": "claude",
+      "status": "confirmed"
+    },
+    {
+      "id": "d_scope",
+      "title": "Retrieval scope",
+      "choice": "Hard-filter by tenant + user + topic first, then search; cross-topic only when asked",
+      "why": "Small search space per topic keeps latency low and avoids leaking unrelated memories",
+      "stage": "requirements",
+      "source": "claude",
+      "status": "rejected"
+    },
+    {
+      "id": "z-q_topic",
+      "title": "Who decides which topic a session belongs to?",
+      "choice": "The user will create a new topic and all the sessions under that",
+      "stage": "requirements",
+      "source": "question",
+      "questionId": "q_topic",
+      "status": "confirmed",
+      "why": "If the chatbot passes it, scoping is a simple filter; if we must infer it, we need a topic classifier and a misroute fallback"
+    },
+    {
+      "id": "z-q_eval",
+      "title": "Do you have (or want) an evaluation set of conversations with expected recalls?",
+      "choice": "Not now",
+      "stage": "requirements",
+      "source": "question",
+      "questionId": "q_eval",
+      "status": "confirmed",
+      "why": "Decides whether we tune ranking weights by measurement now, and is how we'd know if a knowledge graph is needed"
+    },
+    {
+      "id": "d_cache",
+      "title": "Hot cache",
+      "choice": "In-process LRU+TTL cache per service instance; Postgres stays the source of truth, so losing the cache only costs a slower first read",
+      "why": "Fewer moving parts than Redis; fine while one or a few instances run. With several instances each has its own cache, so entries are invalidated by version stamps and a short TTL",
+      "stage": "requirements",
+      "status": "open",
+      "source": "claude"
+    },
+    {
+      "id": "d_auth",
+      "title": "API auth",
+      "choice": "Every call carries X-API-Key (the chatbot's service key) and X-User-Id; a topic and its sessions are only reachable by their owner. /healthz is open; /v1/retrievals needs an operator key",
+      "stage": "api",
+      "status": "open",
+      "source": "claude"
+    },
+    {
+      "id": "z-q_scope",
+      "title": "You rejected 'Retrieval scope'. What should the context call search by default?",
+      "choice": "Current topic only, cross-topic on request (scope=user)",
+      "stage": "api",
+      "source": "question",
+      "questionId": "q_scope",
+      "status": "confirmed",
+      "why": "Sets the default of `scope` on the context endpoint and whether the search index is partitioned by topic or by user"
+    },
+    {
+      "id": "d_no_hq",
+      "title": "No question-indexing",
+      "choice": "Memories are not indexed by generated 'questions this could answer'; implicit follow-ups are handled by episodes and the active-context fallback instead",
+      "why": "User's choice: keep the index and extraction simple",
+      "stage": "requirements",
+      "status": "confirmed",
+      "source": "claude"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "k_light",
+      "text": "As light as possible: few moving parts, one primary datastore, no heavy infra (no separate graph DB or search cluster) in v1"
+    },
+    {
+      "id": "k_latency",
+      "text": "Retrieval p95 under ~150 ms end to end; anything expensive (LLM extraction, summarising, embedding of history) happens at write time, off the hot path"
+    },
+    {
+      "id": "k_nokeys",
+      "text": "Conversations have no reliable identifiers, so plain chunk-RAG over raw transcripts is not enough: structure must be created at write time (typed items, entities, digest)"
+    },
+    {
+      "id": "k_kg",
+      "text": "Knowledge graph is deferred: design entity extraction so a graph can be added later without re-architecting"
+    }
+  ],
+  "outOfScope": [
+    {
+      "id": "o_gen",
+      "text": "Generating the reply to the user (the chatbot does that with the context we return)"
+    },
+    {
+      "id": "o_ui",
+      "text": "End-user UI"
+    },
+    {
+      "id": "o_kg",
+      "text": "A full knowledge graph (v2, only if evaluation shows multi-hop questions fail)"
+    },
+    {
+      "id": "o_media",
+      "text": "Files, images and voice in memory"
+    },
+    {
+      "id": "o_topicui",
+      "text": "Topic management UX (the chatbot owns how topics are created and named)"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q_topic",
+      "text": "Who decides which topic a session belongs to?",
+      "why": "If the chatbot passes it, scoping is a simple filter; if we must infer it, we need a topic classifier and a misroute fallback",
+      "options": [
+        "The chatbot passes the topic id",
+        "We infer it from the first messages",
+        "Both: passed when known, inferred otherwise"
+      ],
+      "stage": "requirements",
+      "answer": "The user will create a new topic and all the sessions under that\n"
+    },
+    {
+      "id": "q_deploy",
+      "text": "How should the memory layer be shipped?",
+      "why": "A library in the chatbot process saves a network hop (~1–3 ms) but shares its resources; a service scales and fails independently",
+      "options": [
+        "Standalone service (HTTP)",
+        "Python library inside the chatbot",
+        "Library first, service later"
+      ],
+      "stage": "requirements",
+      "answer": ""
+    },
+    {
+      "id": "q_eval",
+      "text": "Do you have (or want) an evaluation set of conversations with expected recalls?",
+      "why": "Decides whether we tune ranking weights by measurement now, and is how we'd know if a knowledge graph is needed",
+      "options": [
+        "Yes, we have one",
+        "Build a small synthetic one with the project",
+        "Not now"
+      ],
+      "stage": "requirements",
+      "answer": "Not now"
+    },
+    {
+      "id": "q_scope",
+      "text": "You rejected 'Retrieval scope'. What should the context call search by default?",
+      "why": "Sets the default of `scope` on the context endpoint and whether the search index is partitioned by topic or by user",
+      "options": [
+        "Current topic only, cross-topic on request (scope=user)",
+        "All of the user's topics, current topic boosted",
+        "Topic only, never cross-topic"
+      ],
+      "stage": "api",
+      "answer": "Current topic only, cross-topic on request (scope=user)"
+    }
+  ],
+  "diagrams": [
+    {
+      "id": "g_arch",
+      "kind": "architecture",
+      "title": "Deployment (v1, single process, in-memory)",
+      "nodes": [
+        {
+          "type": "client",
+          "id": "bot",
+          "label": "Chatbot service",
+          "desc": "Calls ingest and context endpoints with the service API key",
+          "usedBy": [
+            "Conversation user"
+          ]
+        },
+        {
+          "type": "client",
+          "id": "ops",
+          "label": "Operator tools",
+          "desc": "curl / admin scripts for explain and forget",
+          "usedBy": [
+            "Operator"
+          ]
+        },
+        {
+          "type": "service",
+          "id": "api",
+          "label": "Memory API",
+          "tech": "FastAPI + uvicorn",
+          "group": "c_proc"
+        },
+        {
+          "type": "worker",
+          "id": "worker",
+          "label": "Memory worker",
+          "tech": "asyncio background task",
+          "desc": "Same process: extraction, digest, forget jobs from an in-memory queue",
+          "group": "c_proc"
+        },
+        {
+          "type": "database",
+          "id": "store",
+          "label": "In-memory store",
+          "tech": "Python dicts + numpy",
+          "desc": "Topics, turns, items, inverted index for keywords, vector matrix per topic",
+          "group": "c_proc"
+        },
+        {
+          "type": "service",
+          "id": "emb",
+          "label": "Local embedder",
+          "tech": "bge-small (ONNX)",
+          "group": "c_proc"
+        },
+        {
+          "type": "external",
+          "id": "llm",
+          "label": "LLM API",
+          "tech": "Claude API"
+        }
+      ],
+      "edges": [
+        {
+          "from": "bot",
+          "to": "api",
+          "label": "HTTP :8000"
+        },
+        {
+          "from": "ops",
+          "to": "api",
+          "label": "HTTP :8000"
+        },
+        {
+          "from": "api",
+          "to": "store",
+          "label": "in-proc"
+        },
+        {
+          "from": "api",
+          "to": "emb",
+          "label": "in-proc"
+        },
+        {
+          "from": "worker",
+          "to": "store",
+          "label": "in-proc"
+        },
+        {
+          "from": "worker",
+          "to": "llm",
+          "label": "HTTPS"
+        }
+      ],
+      "groups": [
+        {
+          "id": "host",
+          "label": "app host",
+          "kind": "host"
+        },
+        {
+          "id": "c_proc",
+          "label": "memory-layer process",
+          "kind": "container",
+          "tech": "Python 3 + uvicorn",
+          "parent": "host"
+        }
+      ],
+      "style": "flow"
+    },
+    {
+      "id": "g_f_session",
+      "kind": "overall",
+      "title": "Create a topic and start a session",
+      "nodes": [
+        {
+          "type": "start",
+          "id": "s",
+          "label": "Chatbot asks for a topic or session"
+        },
+        {
+          "type": "decision",
+          "id": "auth",
+          "label": "Check service key and owner"
+        },
+        {
+          "type": "end",
+          "id": "deny",
+          "label": "Refuse the request",
+          "desc": "401 bad key / 404 not the owner's topic"
+        },
+        {
+          "type": "store",
+          "id": "topic",
+          "label": "Save the topic (if new)"
+        },
+        {
+          "type": "process",
+          "id": "ord",
+          "label": "Give the session the next number in the topic",
+          "desc": "UPDATE topic SET session_count = session_count+1 RETURNING — atomic, safe with concurrent starts"
+        },
+        {
+          "type": "store",
+          "id": "sess",
+          "label": "Save the session"
+        },
+        {
+          "type": "process",
+          "id": "warm",
+          "label": "Load the topic digest into the cache"
+        },
+        {
+          "type": "end",
+          "id": "e",
+          "label": "Return session id"
+        }
+      ],
+      "edges": [
+        {
+          "from": "s",
+          "to": "auth"
+        },
+        {
+          "from": "auth",
+          "to": "deny",
+          "label": "no"
+        },
+        {
+          "from": "auth",
+          "to": "topic",
+          "label": "ok"
+        },
+        {
+          "from": "topic",
+          "to": "ord"
+        },
+        {
+          "from": "ord",
+          "to": "sess"
+        },
+        {
+          "from": "sess",
+          "to": "warm"
+        },
+        {
+          "from": "warm",
+          "to": "e"
+        }
+      ],
+      "covers": [
+        "r_hier"
+      ],
+      "style": "flow"
+    },
+    {
+      "id": "g_f_ingest",
+      "kind": "overall",
+      "title": "Add turns to a session",
+      "nodes": [
+        {
+          "type": "start",
+          "id": "s",
+          "label": "Chatbot sends new turns"
+        },
+        {
+          "type": "decision",
+          "id": "auth",
+          "label": "Check key, owner, session open"
+        },
+        {
+          "type": "end",
+          "id": "deny",
+          "label": "Reject"
+        },
+        {
+          "type": "store",
+          "id": "save",
+          "label": "Save turns (skip ones already saved)",
+          "desc": "INSERT … ON CONFLICT (session_id, client_turn_id) DO NOTHING; seq assigned per session"
+        },
+        {
+          "type": "cache",
+          "id": "cache",
+          "label": "Append to the session's recent-turns cache"
+        },
+        {
+          "type": "decision",
+          "id": "due",
+          "label": "Enough new turns since last extraction?",
+          "desc": "e.g. every 8 turns, or at session end"
+        },
+        {
+          "type": "queue",
+          "id": "job",
+          "label": "Queue an extraction job (one per topic)"
+        },
+        {
+          "type": "end",
+          "id": "e",
+          "label": "Return turn ids"
+        }
+      ],
+      "edges": [
+        {
+          "from": "s",
+          "to": "auth"
+        },
+        {
+          "from": "auth",
+          "to": "deny",
+          "label": "no"
+        },
+        {
+          "from": "auth",
+          "to": "save",
+          "label": "ok"
+        },
+        {
+          "from": "save",
+          "to": "cache"
+        },
+        {
+          "from": "cache",
+          "to": "due"
+        },
+        {
+          "from": "due",
+          "to": "job",
+          "label": "yes"
+        },
+        {
+          "from": "due",
+          "to": "e",
+          "label": "no"
+        },
+        {
+          "from": "job",
+          "to": "e"
+        }
+      ],
+      "covers": [
+        "r_ingest",
+        "r_hier"
+      ],
+      "style": "flow"
+    },
+    {
+      "id": "g_f_extract",
+      "kind": "overall",
+      "title": "Distil turns into memory items (worker)",
+      "nodes": [
+        {
+          "type": "start",
+          "id": "s",
+          "label": "Worker claims an extraction job",
+          "desc": "SELECT … FOR UPDATE SKIP LOCKED"
+        },
+        {
+          "type": "process",
+          "id": "load",
+          "label": "Load new turns + the topic's active items, episodes and entities"
+        },
+        {
+          "type": "external",
+          "id": "llm",
+          "label": "Ask the LLM for typed items, episodes, entities, importance and contradictions",
+          "desc": "Structured JSON; prompt includes existing items and active episodes so it can say 'updates X', 'same as Y', 'fills slot Z of episode E', 'episode E finished'"
+        },
+        {
+          "type": "decision",
+          "id": "ok",
+          "label": "Valid answer?"
+        },
+        {
+          "type": "queue",
+          "id": "retry",
+          "label": "Retry later with backoff"
+        },
+        {
+          "type": "process",
+          "id": "merge",
+          "label": "Merge: add new, bump mentions on repeats, supersede changed ones"
+        },
+        {
+          "type": "process",
+          "id": "ep",
+          "label": "Update episodes: fill known details, mark finished ones done",
+          "desc": "slots JSON: {vehicle:'bike', from:'A', to:'B', fuel:null, distance:null}; text re-rendered from slots for search"
+        },
+        {
+          "type": "process",
+          "id": "score",
+          "label": "Compute importance"
+        },
+        {
+          "type": "process",
+          "id": "emb",
+          "label": "Embed new or changed item texts"
+        },
+        {
+          "type": "store",
+          "id": "store",
+          "label": "Save items, sources, entities in one transaction"
+        },
+        {
+          "type": "queue",
+          "id": "dig",
+          "label": "Queue a digest refresh"
+        }
+      ],
+      "edges": [
+        {
+          "from": "s",
+          "to": "load"
+        },
+        {
+          "from": "load",
+          "to": "llm"
+        },
+        {
+          "from": "llm",
+          "to": "ok"
+        },
+        {
+          "from": "ok",
+          "to": "retry",
+          "label": "no"
+        },
+        {
+          "from": "ok",
+          "to": "merge",
+          "label": "yes"
+        },
+        {
+          "from": "merge",
+          "to": "ep"
+        },
+        {
+          "from": "ep",
+          "to": "score"
+        },
+        {
+          "from": "score",
+          "to": "emb"
+        },
+        {
+          "from": "emb",
+          "to": "store"
+        },
+        {
+          "from": "store",
+          "to": "dig"
+        }
+      ],
+      "covers": [
+        "r_extract",
+        "r_supersede",
+        "r_episode"
+      ],
+      "style": "flow"
+    },
+    {
+      "id": "g_f_digest",
+      "kind": "overall",
+      "title": "Refresh the topic digest (worker)",
+      "nodes": [
+        {
+          "type": "start",
+          "id": "s",
+          "label": "Worker claims a digest job"
+        },
+        {
+          "type": "process",
+          "id": "load",
+          "label": "Load current digest + items changed since its version"
+        },
+        {
+          "type": "decision",
+          "id": "none",
+          "label": "Anything changed?"
+        },
+        {
+          "type": "end",
+          "id": "skip",
+          "label": "Done, nothing to do"
+        },
+        {
+          "type": "external",
+          "id": "llm",
+          "label": "Ask the LLM to fold the changes into the digest within a token cap"
+        },
+        {
+          "type": "decision",
+          "id": "cas",
+          "label": "Save if the version is still the one we read",
+          "desc": "UPDATE … WHERE version = :read_version (optimistic lock); losing writer re-queues"
+        },
+        {
+          "type": "queue",
+          "id": "requeue",
+          "label": "Re-queue (someone else updated it)"
+        },
+        {
+          "type": "store",
+          "id": "store",
+          "label": "Save new digest, version + 1"
+        },
+        {
+          "type": "end",
+          "id": "e",
+          "label": "Caches see the new version on next read"
+        }
+      ],
+      "edges": [
+        {
+          "from": "s",
+          "to": "load"
+        },
+        {
+          "from": "load",
+          "to": "none"
+        },
+        {
+          "from": "none",
+          "to": "skip",
+          "label": "no"
+        },
+        {
+          "from": "none",
+          "to": "llm",
+          "label": "yes"
+        },
+        {
+          "from": "llm",
+          "to": "cas"
+        },
+        {
+          "from": "cas",
+          "to": "requeue",
+          "label": "stale"
+        },
+        {
+          "from": "cas",
+          "to": "store",
+          "label": "ok"
+        },
+        {
+          "from": "store",
+          "to": "e"
+        }
+      ],
+      "covers": [
+        "r_digest"
+      ],
+      "style": "flow"
+    },
+    {
+      "id": "g_f_retrieve",
+      "kind": "overall",
+      "title": "Build the context pack for a message",
+      "nodes": [
+        {
+          "type": "start",
+          "id": "s",
+          "label": "Chatbot sends the user's message"
+        },
+        {
+          "type": "decision",
+          "id": "auth",
+          "label": "Check key and owner"
+        },
+        {
+          "type": "end",
+          "id": "deny",
+          "label": "Refuse the request"
+        },
+        {
+          "type": "cache",
+          "id": "hot",
+          "label": "Get digest, recent turns and active episodes from cache",
+          "desc": "Postgres on miss; active episodes are a small list per topic"
+        },
+        {
+          "type": "process",
+          "id": "expand",
+          "label": "Add entities from recent turns to the query"
+        },
+        {
+          "type": "process",
+          "id": "embed",
+          "label": "Embed the query (skip if embedder is down)"
+        },
+        {
+          "type": "store",
+          "id": "search",
+          "label": "Keyword, meaning and entity search in one round trip",
+          "desc": "Filtered to topic (or user when scope=user), active items only; top 50 each"
+        },
+        {
+          "type": "process",
+          "id": "fuse",
+          "label": "Fuse the lists into one relevance score",
+          "desc": "Reciprocal rank fusion, normalised 0–1"
+        },
+        {
+          "type": "process",
+          "id": "boost",
+          "label": "Boost by recency and importance; drop weak matches",
+          "desc": "final = rel × (1 + 0.5·recency + 0.7·importance); floor 0.2"
+        },
+        {
+          "type": "decision",
+          "id": "strong",
+          "label": "Any good match?",
+          "desc": "best final score ≥ threshold"
+        },
+        {
+          "type": "process",
+          "id": "fb",
+          "label": "Use the active context instead: open episodes, open questions, recent important items",
+          "desc": "match=fallback, fallback=true"
+        },
+        {
+          "type": "process",
+          "id": "dedupe",
+          "label": "Remove near-duplicates",
+          "desc": "MMR λ=0.7"
+        },
+        {
+          "type": "process",
+          "id": "pack",
+          "label": "Fill the token budget: digest, active episodes, recent turns, top items"
+        },
+        {
+          "type": "end",
+          "id": "e",
+          "label": "Return the context pack"
+        },
+        {
+          "type": "store",
+          "id": "log",
+          "label": "Log the retrieval (after responding)"
+        }
+      ],
+      "edges": [
+        {
+          "from": "s",
+          "to": "auth"
+        },
+        {
+          "from": "auth",
+          "to": "deny",
+          "label": "no"
+        },
+        {
+          "from": "auth",
+          "to": "hot",
+          "label": "ok"
+        },
+        {
+          "from": "hot",
+          "to": "expand"
+        },
+        {
+          "from": "expand",
+          "to": "embed"
+        },
+        {
+          "from": "embed",
+          "to": "search"
+        },
+        {
+          "from": "search",
+          "to": "fuse"
+        },
+        {
+          "from": "fuse",
+          "to": "boost"
+        },
+        {
+          "from": "boost",
+          "to": "strong"
+        },
+        {
+          "from": "strong",
+          "to": "dedupe",
+          "label": "yes"
+        },
+        {
+          "from": "strong",
+          "to": "fb",
+          "label": "no"
+        },
+        {
+          "from": "fb",
+          "to": "dedupe"
+        },
+        {
+          "from": "dedupe",
+          "to": "pack"
+        },
+        {
+          "from": "pack",
+          "to": "e"
+        },
+        {
+          "from": "e",
+          "to": "log"
+        }
+      ],
+      "covers": [
+        "r_retrieve",
+        "r_rank",
+        "r_pack",
+        "r_rewrite",
+        "r_degrade",
+        "r_episode",
+        "r_fallback"
+      ],
+      "style": "flow"
+    },
+    {
+      "id": "g_j_user",
+      "kind": "journey",
+      "title": "Pick up a topic in a new session",
+      "nodes": [
+        {
+          "type": "actor",
+          "id": "a",
+          "label": "Conversation user"
+        },
+        {
+          "type": "process",
+          "id": "1",
+          "label": "Opens an existing topic"
+        },
+        {
+          "type": "process",
+          "id": "2",
+          "label": "Asks a follow-up about last week's decision"
+        },
+        {
+          "type": "process",
+          "id": "3",
+          "label": "Bot answers using the earlier decision, without re-explaining"
+        },
+        {
+          "type": "process",
+          "id": "4",
+          "label": "Changes their mind on one point"
+        },
+        {
+          "type": "end",
+          "id": "5",
+          "label": "Next session, the bot remembers the new choice, not the old"
+        }
+      ],
+      "edges": [
+        {
+          "from": "a",
+          "to": "1"
+        },
+        {
+          "from": "1",
+          "to": "2"
+        },
+        {
+          "from": "2",
+          "to": "3"
+        },
+        {
+          "from": "3",
+          "to": "4"
+        },
+        {
+          "from": "4",
+          "to": "5"
+        }
+      ],
+      "actor": "a_user",
+      "style": "flow"
+    },
+    {
+      "id": "g_j_user2",
+      "kind": "journey",
+      "title": "Start a new topic",
+      "nodes": [
+        {
+          "type": "actor",
+          "id": "a",
+          "label": "Conversation user"
+        },
+        {
+          "type": "process",
+          "id": "1",
+          "label": "Creates a topic and names it"
+        },
+        {
+          "type": "process",
+          "id": "2",
+          "label": "Chats; nothing from other topics leaks in"
+        },
+        {
+          "type": "end",
+          "id": "3",
+          "label": "Leaves; the session closes after idle time"
+        }
+      ],
+      "edges": [
+        {
+          "from": "a",
+          "to": "1"
+        },
+        {
+          "from": "1",
+          "to": "2"
+        },
+        {
+          "from": "2",
+          "to": "3"
+        }
+      ],
+      "actor": "a_user",
+      "style": "flow"
+    },
+    {
+      "id": "g_j_ops",
+      "kind": "journey",
+      "title": "Find out why the bot missed something",
+      "nodes": [
+        {
+          "type": "actor",
+          "id": "a",
+          "label": "Operator"
+        },
+        {
+          "type": "process",
+          "id": "1",
+          "label": "Gets the retrieval id from the chatbot's logs"
+        },
+        {
+          "type": "process",
+          "id": "2",
+          "label": "Opens the explanation: expanded query and each score"
+        },
+        {
+          "type": "decision",
+          "id": "3",
+          "label": "Sees the item was missing, weak or outranked"
+        },
+        {
+          "type": "end",
+          "id": "4",
+          "label": "Adjusts weights or the extraction prompt"
+        }
+      ],
+      "edges": [
+        {
+          "from": "a",
+          "to": "1"
+        },
+        {
+          "from": "1",
+          "to": "2"
+        },
+        {
+          "from": "2",
+          "to": "3"
+        },
+        {
+          "from": "3",
+          "to": "4"
+        }
+      ],
+      "actor": "a_ops",
+      "style": "flow"
+    },
+    {
+      "id": "g_j_ops2",
+      "kind": "journey",
+      "title": "Forget a session on request",
+      "nodes": [
+        {
+          "type": "actor",
+          "id": "a",
+          "label": "Operator"
+        },
+        {
+          "type": "process",
+          "id": "1",
+          "label": "Deletes the session (or topic)"
+        },
+        {
+          "type": "process",
+          "id": "2",
+          "label": "Turns, items and embeddings are removed; digest rebuilt"
+        },
+        {
+          "type": "end",
+          "id": "3",
+          "label": "Retrieval no longer returns anything from it"
+        }
+      ],
+      "edges": [
+        {
+          "from": "a",
+          "to": "1"
+        },
+        {
+          "from": "1",
+          "to": "2"
+        },
+        {
+          "from": "2",
+          "to": "3"
+        }
+      ],
+      "actor": "a_ops",
+      "style": "flow"
+    },
+    {
+      "id": "g_f_forget",
+      "kind": "overall",
+      "title": "Forget a session or topic",
+      "nodes": [
+        {
+          "type": "start",
+          "id": "s",
+          "label": "Delete request arrives"
+        },
+        {
+          "type": "decision",
+          "id": "auth",
+          "label": "Check key and owner"
+        },
+        {
+          "type": "end",
+          "id": "deny",
+          "label": "Refuse the request"
+        },
+        {
+          "type": "store",
+          "id": "mark",
+          "label": "Mark deleted so retrieval skips it at once"
+        },
+        {
+          "type": "cache",
+          "id": "drop",
+          "label": "Cache entries for the topic dropped"
+        },
+        {
+          "type": "queue",
+          "id": "job",
+          "label": "Queue a forget job"
+        },
+        {
+          "type": "process",
+          "id": "purge",
+          "label": "Worker removes turns, items, sources, entities, logs"
+        },
+        {
+          "type": "process",
+          "id": "dig",
+          "label": "Rebuild the digest from what remains"
+        },
+        {
+          "type": "end",
+          "id": "e",
+          "label": "Nothing from it can be retrieved"
+        }
+      ],
+      "edges": [
+        {
+          "from": "s",
+          "to": "auth"
+        },
+        {
+          "from": "auth",
+          "to": "deny",
+          "label": "no"
+        },
+        {
+          "from": "auth",
+          "to": "mark",
+          "label": "ok"
+        },
+        {
+          "from": "mark",
+          "to": "drop"
+        },
+        {
+          "from": "drop",
+          "to": "job"
+        },
+        {
+          "from": "job",
+          "to": "purge"
+        },
+        {
+          "from": "purge",
+          "to": "dig"
+        },
+        {
+          "from": "dig",
+          "to": "e"
+        }
+      ],
+      "covers": [
+        "r_forget"
+      ],
+      "style": "flow"
+    }
+  ],
+  "positions": {},
+  "apis": [
+    {
+      "id": "api_topic_create",
+      "method": "POST",
+      "path": "/v1/topics",
+      "summary": "Create a topic for a user (the user starts a new topic)",
+      "serves": [
+        "r_hier"
+      ],
+      "auth": true,
+      "request": "{ title, description? }",
+      "response": "{ topic_id, created_at }"
+    },
+    {
+      "id": "api_topic_get",
+      "method": "GET",
+      "path": "/v1/topics/{topic_id}",
+      "summary": "Get a topic with its sessions (id, started/ended, turn count)",
+      "serves": [
+        "r_hier"
+      ],
+      "auth": true,
+      "response": "{ topic_id, title, sessions: [{ session_id, started_at, ended_at?, turns }] }"
+    },
+    {
+      "id": "api_session_start",
+      "method": "POST",
+      "path": "/v1/topics/{topic_id}/sessions",
+      "summary": "Start a session in a topic; warms the cache with the topic digest",
+      "serves": [
+        "r_hier",
+        "r_digest"
+      ],
+      "auth": true,
+      "request": "{ }",
+      "response": "{ session_id, started_at }"
+    },
+    {
+      "id": "api_session_end",
+      "method": "POST",
+      "path": "/v1/sessions/{session_id}/end",
+      "summary": "Close a session; queues final extraction and a digest refresh (idle sessions are closed automatically too)",
+      "serves": [
+        "r_extract",
+        "r_digest"
+      ],
+      "auth": true,
+      "response": "202 { session_id, ended_at, job_id }"
+    },
+    {
+      "id": "api_turn_add",
+      "method": "POST",
+      "path": "/v1/sessions/{session_id}/turns",
+      "summary": "Append one or more turns; stores them and queues extraction in the background (no LLM on this call)",
+      "serves": [
+        "r_ingest",
+        "r_extract"
+      ],
+      "auth": true,
+      "request": "{ turns: [{ role: user|assistant, content, ts?, client_turn_id? }] }",
+      "response": "201 { turns: [{ turn_id, seq }] }  (client_turn_id makes retries idempotent)"
+    },
+    {
+      "id": "api_context",
+      "method": "POST",
+      "path": "/v1/topics/{topic_id}/context",
+      "summary": "The retrieval call: from the user's message and the recent turns, return a token-budgeted context pack (digest + active episodes + ranked memories + recent turns), with sources; when nothing matches well it returns the topic's active context flagged as fallback",
+      "serves": [
+        "r_retrieve",
+        "r_rank",
+        "r_pack",
+        "r_rewrite",
+        "r_supersede",
+        "r_degrade",
+        "r_xtopic",
+        "r_episode",
+        "r_fallback"
+      ],
+      "auth": true,
+      "request": "{ session_id, query, recent_turns?: n (default 6), token_budget (default 1500), scope?: topic|user, types?: [fact|decision|preference|open_question|entity|episode], explain?: bool }",
+      "response": "{ retrieval_id, digest, items: [{ memory_id, type, text, slots?, score, match: direct|episode|fallback, session_id, source_turn_ids, created_at }], recent_turns: [...], fallback: bool, tokens_used, degraded: [...], explain? }"
+    },
+    {
+      "id": "api_digest",
+      "method": "GET",
+      "path": "/v1/topics/{topic_id}/digest",
+      "summary": "Read the topic's current digest and the sessions it covers",
+      "serves": [
+        "r_digest"
+      ],
+      "auth": true,
+      "response": "{ text, version, covers_until_session, updated_at }"
+    },
+    {
+      "id": "api_memories",
+      "method": "GET",
+      "path": "/v1/topics/{topic_id}/memories",
+      "summary": "List a topic's memory items (filter by type or status, e.g. active episodes; include superseded ones) for inspection",
+      "serves": [
+        "r_hier",
+        "r_supersede",
+        "r_explain",
+        "r_episode"
+      ],
+      "auth": true,
+      "request": "?type=&status=&include_superseded=false&limit=50&cursor=",
+      "response": "{ items: [{ memory_id, type, text, slots?, status, importance, superseded_by?, session_id }], next_cursor }"
+    },
+    {
+      "id": "api_retrieval_get",
+      "method": "GET",
+      "path": "/v1/retrievals/{retrieval_id}",
+      "summary": "Explain a past retrieval: expanded query, candidates and each score signal (operator key)",
+      "serves": [
+        "r_explain"
+      ],
+      "auth": true,
+      "response": "{ query, expanded_query, candidates: [{ memory_id, lexical, semantic, recency, importance, final }], latency_ms, degraded }"
+    },
+    {
+      "id": "api_session_delete",
+      "method": "DELETE",
+      "path": "/v1/sessions/{session_id}",
+      "summary": "Forget a session: turns, derived memories, embeddings; queues a digest rebuild",
+      "serves": [
+        "r_forget"
+      ],
+      "auth": true,
+      "response": "202 { deleted: true, job_id }"
+    },
+    {
+      "id": "api_topic_delete",
+      "method": "DELETE",
+      "path": "/v1/topics/{topic_id}",
+      "summary": "Forget a whole topic and everything derived from it",
+      "serves": [
+        "r_forget"
+      ],
+      "auth": true,
+      "response": "202 { deleted: true }"
+    },
+    {
+      "id": "api_health",
+      "method": "GET",
+      "path": "/healthz",
+      "summary": "Liveness and dependency status (database, embedder, worker queue depth) for graceful degradation",
+      "serves": [
+        "r_degrade"
+      ],
+      "auth": false,
+      "response": "{ status, db, embedder, queue_depth }"
+    }
+  ],
+  "entities": [
+    {
+      "id": "e_topic",
+      "name": "Topic",
+      "desc": "A user-created subject; owns all sessions and memories under it",
+      "store": "Postgres",
+      "durability": "critical",
+      "fields": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "string"
+        },
+        {
+          "name": "user_id",
+          "type": "string"
+        },
+        {
+          "name": "title",
+          "type": "string"
+        },
+        {
+          "name": "description",
+          "type": "text"
+        },
+        {
+          "name": "session_count",
+          "type": "int"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "deleted_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "id": "e_session",
+      "name": "Session",
+      "desc": "One conversation inside a topic. ordinal (1,2,3… per topic) is the clock for session-based recency",
+      "store": "Postgres",
+      "durability": "critical",
+      "fields": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "topic_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_topic"
+        },
+        {
+          "name": "ordinal",
+          "type": "int"
+        },
+        {
+          "name": "status",
+          "type": "enum"
+        },
+        {
+          "name": "started_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "last_turn_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "ended_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "extracted_until_seq",
+          "type": "int"
+        }
+      ]
+    },
+    {
+      "id": "e_turn",
+      "name": "Turn",
+      "desc": "One message, the source of truth everything else is derived from. Unique (session_id, client_turn_id) makes retries idempotent",
+      "store": "Postgres",
+      "durability": "critical",
+      "fields": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "session_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_session"
+        },
+        {
+          "name": "topic_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_topic"
+        },
+        {
+          "name": "seq",
+          "type": "int"
+        },
+        {
+          "name": "role",
+          "type": "enum"
+        },
+        {
+          "name": "content",
+          "type": "text"
+        },
+        {
+          "name": "client_turn_id",
+          "type": "string"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "id": "e_memory",
+      "name": "Memory item",
+      "desc": "A distilled fact, decision, preference, open question, entity note or episode. Episodes (ongoing activities, e.g. a trip) keep their known and missing details in slots; status active/done drives the fallback. Carries the search columns (tsvector, embedding) and scoring inputs. user_id copied in so cross-topic search (scope=user) is one filter",
+      "store": "Postgres (pgvector + full-text)",
+      "durability": "lossy",
+      "fields": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "topic_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_topic"
+        },
+        {
+          "name": "user_id",
+          "type": "string"
+        },
+        {
+          "name": "session_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_session"
+        },
+        {
+          "name": "session_ordinal",
+          "type": "int"
+        },
+        {
+          "name": "type",
+          "type": "enum"
+        },
+        {
+          "name": "text",
+          "type": "text"
+        },
+        {
+          "name": "slots",
+          "type": "json"
+        },
+        {
+          "name": "status",
+          "type": "enum"
+        },
+        {
+          "name": "superseded_by",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_memory"
+        },
+        {
+          "name": "importance",
+          "type": "decimal"
+        },
+        {
+          "name": "mention_count",
+          "type": "int"
+        },
+        {
+          "name": "last_seen_ordinal",
+          "type": "int"
+        },
+        {
+          "name": "embedding",
+          "type": "vector(384)"
+        },
+        {
+          "name": "search_tsv",
+          "type": "tsvector"
+        },
+        {
+          "name": "extractor_version",
+          "type": "string"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "id": "e_source",
+      "name": "Memory source",
+      "desc": "Which turns a memory came from (citations in the context pack)",
+      "store": "Postgres",
+      "durability": "lossy",
+      "fields": [
+        {
+          "name": "memory_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_memory"
+        },
+        {
+          "name": "turn_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_turn"
+        }
+      ]
+    },
+    {
+      "id": "e_entity",
+      "name": "Entity",
+      "desc": "A named thing in a topic (person, product, file, place…), with aliases; used to expand vague queries. The seed of a future knowledge graph",
+      "store": "Postgres",
+      "durability": "lossy",
+      "fields": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "topic_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_topic"
+        },
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "normalized",
+          "type": "string"
+        },
+        {
+          "name": "kind",
+          "type": "string"
+        },
+        {
+          "name": "aliases",
+          "type": "json"
+        },
+        {
+          "name": "last_seen_ordinal",
+          "type": "int"
+        }
+      ]
+    },
+    {
+      "id": "e_mem_entity",
+      "name": "Memory entity",
+      "desc": "Link: which entities a memory mentions",
+      "store": "Postgres",
+      "durability": "lossy",
+      "fields": [
+        {
+          "name": "memory_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_memory"
+        },
+        {
+          "name": "entity_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_entity"
+        }
+      ]
+    },
+    {
+      "id": "e_digest",
+      "name": "Topic digest",
+      "desc": "Rolling summary of a topic's earlier sessions; version bumps on each refresh and doubles as the in-memory cache's invalidation stamp",
+      "store": "Postgres (cached in-process)",
+      "durability": "lossy",
+      "fields": [
+        {
+          "name": "topic_id",
+          "type": "uuid",
+          "key": "pk",
+          "ref": "e_topic"
+        },
+        {
+          "name": "version",
+          "type": "int"
+        },
+        {
+          "name": "text",
+          "type": "text"
+        },
+        {
+          "name": "token_count",
+          "type": "int"
+        },
+        {
+          "name": "covers_until_ordinal",
+          "type": "int"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "id": "e_job",
+      "name": "Job",
+      "desc": "Background work queue in Postgres (claimed with SELECT … FOR UPDATE SKIP LOCKED; no Redis). One pending extract/digest job per topic at a time (unique partial index) so concurrent sessions don't race on the digest",
+      "store": "Postgres",
+      "durability": "critical",
+      "fields": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "kind",
+          "type": "enum"
+        },
+        {
+          "name": "topic_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_topic"
+        },
+        {
+          "name": "session_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_session"
+        },
+        {
+          "name": "status",
+          "type": "enum"
+        },
+        {
+          "name": "attempts",
+          "type": "int"
+        },
+        {
+          "name": "run_after",
+          "type": "timestamp"
+        },
+        {
+          "name": "locked_until",
+          "type": "timestamp"
+        },
+        {
+          "name": "last_error",
+          "type": "text"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp"
+        }
+      ]
+    },
+    {
+      "id": "e_retrieval",
+      "name": "Retrieval log",
+      "desc": "One row per context call: query, expansion, each candidate's signal scores, latency, degraded flags. Backs the explain endpoint and later weight tuning; kept 30 days",
+      "store": "Postgres",
+      "durability": "lossy",
+      "fields": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "topic_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_topic"
+        },
+        {
+          "name": "session_id",
+          "type": "uuid",
+          "key": "fk",
+          "ref": "e_session"
+        },
+        {
+          "name": "query",
+          "type": "text"
+        },
+        {
+          "name": "expanded_query",
+          "type": "text"
+        },
+        {
+          "name": "candidates",
+          "type": "json"
+        },
+        {
+          "name": "latency_ms",
+          "type": "int"
+        },
+        {
+          "name": "degraded",
+          "type": "json"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamp"
+        }
+      ]
+    }
+  ],
+  "decisions": [
+    {
+      "id": "dd_write_time",
+      "title": "Where the intelligence lives",
+      "choice": "Write time: an LLM worker turns turns into typed items, entities and a digest; read time is pure SQL + arithmetic",
+      "options": [
+        "Chunk-RAG over raw transcripts",
+        "LLM at read time (rewrite/rerank)",
+        "Structure at write time"
+      ],
+      "why": "Conversations have no keys, so we create them once at write time; keeps retrieval p95 < 150 ms with no LLM",
+      "drivenBy": [
+        "k_nokeys",
+        "k_latency",
+        "c_hotllm"
+      ]
+    },
+    {
+      "id": "dd_hybrid",
+      "title": "Candidate search",
+      "choice": "Three searches in Postgres (full-text, pgvector cosine, entity match), fused with reciprocal rank fusion",
+      "options": [
+        "Vector only",
+        "Keyword only",
+        "Hybrid + RRF"
+      ],
+      "why": "Vectors miss exact names/numbers, keywords miss paraphrase; RRF needs no score calibration",
+      "drivenBy": [
+        "r_retrieve",
+        "r_rank"
+      ]
+    },
+    {
+      "id": "dd_score",
+      "title": "Final score",
+      "choice": "relevance × (1 + 0.5·recency + 0.7·importance), relevance floor 0.2, then MMR",
+      "options": [
+        "Weighted sum (Generative Agents)",
+        "Multiplicative boost"
+      ],
+      "why": "Recency and importance can reorder relevant items but never rescue irrelevant ones",
+      "drivenBy": [
+        "r_rank"
+      ]
+    },
+    {
+      "id": "dd_recency",
+      "title": "Recency clock",
+      "choice": "Decay by session distance (per-type half-life: preference ∞, decision 20, fact 10, episode 5 while active, open question 3) with a weak 90-day time factor; done episodes decay like facts",
+      "why": "Returning to a topic after months shouldn't make the latest decision look stale",
+      "drivenBy": [
+        "r_rank",
+        "r_supersede",
+        "r_episode"
+      ]
+    },
+    {
+      "id": "dd_importance",
+      "title": "Importance",
+      "choice": "Stored 0–1 score set by the worker: 0.4 LLM rating + 0.2 type prior + 0.2 repetition across sessions + 0.2 explicit cues; updated on re-mention",
+      "why": "Zero cost at read time; repetition and corrections are strong, cheap signals",
+      "drivenBy": [
+        "r_extract",
+        "r_rank"
+      ]
+    },
+    {
+      "id": "dd_store",
+      "title": "Storage (v1)",
+      "choice": "In-memory store inside the service process: dicts per table, a keyword index and a numpy vector matrix per topic, an asyncio job queue. The data model stays the same; Postgres + pgvector adapters are the v2 target behind the same ports",
+      "options": [
+        "Postgres + pgvector",
+        "In-memory (v1)"
+      ],
+      "why": "User's choice: lightest possible start, no database to install; the ports keep the swap to Postgres a new-adapter change",
+      "drivenBy": [
+        "k_light"
+      ]
+    },
+    {
+      "id": "dd_queue",
+      "title": "Background jobs",
+      "choice": "In-process asyncio queue with one pending job per topic and kind; worker runs as a background task of the API process; digest saved with a version check",
+      "why": "Separate processes can't share an in-memory store; coalescing still prevents digest races between concurrent sessions",
+      "drivenBy": [
+        "c_concurrency",
+        "d_async",
+        "dd_store"
+      ]
+    },
+    {
+      "id": "dd_edge",
+      "title": "No gateway, WAF or CDN",
+      "choice": "Chatbot calls the API directly inside the private network",
+      "why": "Only one internal caller with a service key; add a gateway when a second caller or public access appears",
+      "drivenBy": [
+        "sec_auth"
+      ]
+    },
+    {
+      "id": "dd_ann",
+      "title": "Vector search",
+      "choice": "Exact cosine over a per-topic numpy matrix, rebuilt when the topic's items change",
+      "why": "A topic holds a few thousand items at most; a matrix product takes about a millisecond",
+      "drivenBy": [
+        "c_volume"
+      ]
+    },
+    {
+      "id": "dd_episode",
+      "title": "Implicit follow-ups",
+      "choice": "Episodes with slots (known + missing details); active episodes always join the pack within budget, and a slot name in the query (fuel, distance…) matches its episode",
+      "options": [
+        "Question-indexing (doc2query)",
+        "Episodes with slots",
+        "Knowledge graph"
+      ],
+      "why": "Handles 'how much fuel did I spend?' after 'I'm taking a bike from A to B' with no LLM at read time; user chose episodes + fallback over question-indexing",
+      "drivenBy": [
+        "r_episode",
+        "d_no_hq",
+        "c_hotllm"
+      ]
+    },
+    {
+      "id": "dd_fallback",
+      "title": "Low-match fallback",
+      "choice": "If no item scores above the threshold, return open episodes, open questions and recent high-importance items, flagged fallback",
+      "why": "Built-on queries share no words with what they build on; the active context is the best guess, and the flag lets the chatbot treat it as background",
+      "drivenBy": [
+        "r_fallback"
+      ]
+    }
+  ],
+  "risks": [
+    {
+      "id": "rk_llm",
+      "component": "LLM API (extraction)",
+      "failure": "Down, slow or returns invalid JSON: new memories stop appearing",
+      "mitigation": "Retries with backoff; turns are safe in Postgres and the current session uses raw recent turns; re-extract later; alert on queue age",
+      "impact": "medium"
+    },
+    {
+      "id": "rk_extract_quality",
+      "component": "Extraction quality",
+      "failure": "Wrong or missing items, bad supersession (a still-true fact hidden)",
+      "mitigation": "Items cite source turns; superseded items kept, not deleted; extractor_version allows re-extraction; explain endpoint to spot misses",
+      "impact": "high"
+    },
+    {
+      "id": "rk_embed",
+      "component": "Local embedder",
+      "failure": "Model fails to load or is slow under CPU load",
+      "mitigation": "Retrieval falls back to keyword + entity search and flags degraded; embed off the event loop in a thread pool",
+      "impact": "medium"
+    },
+    {
+      "id": "rk_pg",
+      "component": "In-memory store",
+      "failure": "A restart or crash loses everything, including conversation turns (critical data)",
+      "mitigation": "Accepted for v1. Next steps: optional snapshot to disk, then the Postgres adapters behind the same ports",
+      "impact": "high"
+    },
+    {
+      "id": "rk_cache",
+      "component": "In-process cache",
+      "failure": "Stale digest across instances, or memory growth",
+      "mitigation": "Bounded LRU + short TTL + version check on digest; Postgres is truth so loss only costs latency",
+      "impact": "low"
+    },
+    {
+      "id": "rk_lag",
+      "component": "Worker backlog",
+      "failure": "Bursts of sessions delay extraction, so next session misses recent memories",
+      "mitigation": "One job per topic coalesces work; scale workers horizontally (SKIP LOCKED); extract on session start if behind",
+      "impact": "medium"
+    },
+    {
+      "id": "rk_leak",
+      "component": "Scoping",
+      "failure": "A bug returns another user's memories",
+      "mitigation": "Every query filters by user_id + topic_id in the repository layer; tests for cross-user access; optional Postgres row-level security",
+      "impact": "high"
+    },
+    {
+      "id": "rk_scale",
+      "component": "Single process",
+      "failure": "Only one instance can run; memory grows with users (~50 GB/yr at full scale won't fit)",
+      "mitigation": "Fine for development and early use; the move to Postgres removes the limit",
+      "impact": "medium"
+    }
+  ],
+  "screens": [],
+  "nfr": {
+    "scale": {
+      "users": 10000,
+      "activeShare": 0.2,
+      "requestsPerUser": 60,
+      "peakFactor": 4
+    },
+    "durability": {
+      "critical": [
+        "conversation turns (source of truth)",
+        "topic and session records"
+      ],
+      "lossy": [
+        "memory items (re-extractable)",
+        "embeddings",
+        "topic digests",
+        "retrieval cache",
+        "retrieval logs"
+      ]
+    },
+    "storage": {
+      "retention": "1 year",
+      "recordsPerUser": 400,
+      "files": "none"
+    },
+    "security": [
+      {
+        "id": "sec_auth",
+        "text": "Only the chatbot service calls the memory layer, with a service API key; every call is scoped to a tenant + user, and a topic can only be read by its owner",
+        "status": "open"
+      },
+      {
+        "id": "sec_pii",
+        "text": "Conversation text and extracted memories may contain personal data; encrypted at rest, never logged in plain text",
+        "status": "open"
+      },
+      {
+        "id": "sec_reg",
+        "text": "GDPR-style right to be forgotten applies: deleting a user, topic or session must remove derived items and embeddings too",
+        "status": "open"
+      }
+    ],
+    "custom": [
+      {
+        "id": "c_concurrency",
+        "title": "Concurrent sessions",
+        "ask": "Can one topic have several sessions active at the same time (e.g. two devices or tabs)?",
+        "why": "Decides whether the topic digest and memory items need versioned, conflict-free updates or a simple single-writer per topic",
+        "options": [
+          "No, one active session per topic",
+          "Yes, a few at once",
+          "Yes, many (shared/team topics)"
+        ],
+        "answer": "Yes, a few at once",
+        "status": "open"
+      },
+      {
+        "id": "c_freshness",
+        "title": "Memory freshness",
+        "ask": "How soon must something said be findable by retrieval?",
+        "why": "Sets whether extraction can be batched at session end or must run per turn; drives worker load and the in-session buffer",
+        "options": [
+          "Same session: raw recent turns are enough, items by next session",
+          "Within a few seconds, items from the current session too",
+          "Immediately, every turn indexed synchronously"
+        ],
+        "answer": "Same session: raw recent turns are enough, items by next session",
+        "status": "open"
+      },
+      {
+        "id": "c_hotllm",
+        "title": "LLM on the hot path",
+        "ask": "May the retrieval call itself use an LLM (query rewrite / reranking)?",
+        "why": "An LLM call adds 200–1000 ms; without it, rewriting and reranking must be heuristic or a small local model",
+        "options": [
+          "No LLM; heuristics + small local models only",
+          "A small fast model, under ~150 ms",
+          "Yes, latency is secondary to quality"
+        ],
+        "answer": "No LLM; heuristics + small local models only",
+        "status": "open"
+      },
+      {
+        "id": "c_volume",
+        "title": "Topic size",
+        "ask": "How large does a topic get: sessions per topic and turns per session?",
+        "why": "Small topics can be searched exhaustively in memory; large ones need indexes and a digest hierarchy",
+        "options": [
+          "Small: <20 sessions, <50 turns each",
+          "Medium: <200 sessions",
+          "Large: thousands of sessions"
+        ],
+        "answer": "Medium: <200 sessions",
+        "status": "open"
+      }
+    ],
+    "confirmed": [],
+    "readWrite": "balanced",
+    "availability": "99.9%"
+  },
+  "relations": [
+    {
+      "from": "e_topic",
+      "to": "e_session",
+      "kind": "1-n",
+      "label": "has"
+    },
+    {
+      "from": "e_session",
+      "to": "e_turn",
+      "kind": "1-n",
+      "label": "contains"
+    },
+    {
+      "from": "e_topic",
+      "to": "e_memory",
+      "kind": "1-n",
+      "label": "remembers"
+    },
+    {
+      "from": "e_session",
+      "to": "e_memory",
+      "kind": "1-n",
+      "label": "origin of"
+    },
+    {
+      "from": "e_memory",
+      "to": "e_turn",
+      "kind": "n-n",
+      "label": "cites (via Memory source)"
+    },
+    {
+      "from": "e_memory",
+      "to": "e_memory",
+      "kind": "1-n",
+      "label": "supersedes"
+    },
+    {
+      "from": "e_topic",
+      "to": "e_entity",
+      "kind": "1-n",
+      "label": "knows"
+    },
+    {
+      "from": "e_memory",
+      "to": "e_entity",
+      "kind": "n-n",
+      "label": "mentions (via Memory entity)"
+    },
+    {
+      "from": "e_topic",
+      "to": "e_digest",
+      "kind": "1-1",
+      "label": "summarised by"
+    },
+    {
+      "from": "e_topic",
+      "to": "e_job",
+      "kind": "1-n",
+      "label": "queues"
+    },
+    {
+      "from": "e_topic",
+      "to": "e_retrieval",
+      "kind": "1-n",
+      "label": "logs"
+    }
+  ],
+  "mockupCss": "",
+  "stages": {
+    "requirements": {
+      "changed": 19,
+      "approved": 19
+    },
+    "api": {
+      "changed": 20,
+      "approved": 20
+    },
+    "data": {
+      "changed": 21,
+      "approved": 21
+    },
+    "design": {
+      "changed": 24,
+      "approved": 24
+    },
+    "screens": {
+      "changed": 0,
+      "approved": null
+    }
+  },
+  "drafting": null,
+  "rev": 24
+}

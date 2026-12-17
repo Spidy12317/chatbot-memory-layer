@@ -1,0 +1,97 @@
+{
+  "folder": "app/application/ports",
+  "flows": [
+    {
+      "id": "ports",
+      "title": "Contracts the use cases depend on",
+      "entry": "app/application/ports/__init__.py:1",
+      "change": "new",
+      "spine": [
+        {
+          "kind": "step",
+          "id": "s1",
+          "module": "ports (typing.Protocol classes)",
+          "name": "Define what storage, search, AI and cache must offer",
+          "desc": "Use cases depend on these, never on Postgres, Claude or the cache directly."
+        }
+      ],
+      "refs": [
+        {
+          "title": "Storage ports",
+          "rows": [
+            [
+              "TopicRepository",
+              "create_topic, get_topic(user, topic), get_topic_by_id(topic) for the worker, list_sessions, start_session (atomic number), get_session, touch/end/close_idle sessions, mark deleted",
+              "topics and sessions"
+            ],
+            [
+              "TurnRepository",
+              "add_many (idempotent), recent, after_seq, count_after_seq, sessions_pending_extraction",
+              "turns"
+            ],
+            [
+              "MemoryRepository",
+              "search → candidates; active_context; active_items; active_episodes; entities; changed_since; list_items; apply(change set); missing/set embeddings",
+              "memory items, entities, sources"
+            ],
+            [
+              "DigestRepository",
+              "get, save_if_version (optimistic), reset",
+              "digests"
+            ],
+            [
+              "JobQueue",
+              "enqueue (one pending per topic+kind), claim, complete, fail (backoff), depth",
+              "background work"
+            ],
+            [
+              "RetrievalLog",
+              "write, get",
+              "explain data"
+            ],
+            [
+              "Purger",
+              "purge_session, purge_topic",
+              "hard delete for forget"
+            ]
+          ],
+          "id": "rsfg5j3"
+        },
+        {
+          "title": "Service ports",
+          "rows": [
+            [
+              "Embedder",
+              "embed(texts) → vectors; healthy()",
+              "text to vectors"
+            ],
+            [
+              "MemoryExtractor",
+              "extract(turns, active items, episodes, entities) → Extraction",
+              "AI extraction"
+            ],
+            [
+              "DigestWriter",
+              "fold(digest, changed items, token cap) → text",
+              "AI digest update"
+            ],
+            [
+              "Cache",
+              "get(key), set(key, value, ttl), drop_prefix(prefix)",
+              "in-process hot cache"
+            ],
+            [
+              "Clock",
+              "now()",
+              "time, for tests"
+            ]
+          ],
+          "id": "rij0jiy"
+        }
+      ],
+      "origin": "manual",
+      "status": "done"
+    }
+  ],
+  "purpose": "Abstract interfaces (ABC/Protocol) the use cases need: repositories, gateways, presenters."
+}

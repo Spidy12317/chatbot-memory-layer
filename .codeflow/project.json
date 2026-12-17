@@ -1,0 +1,33 @@
+{
+  "name": "chatbot",
+  "folders": [
+    "app/domain/entities",
+    "app/domain/services",
+    "app/application/use_cases",
+    "app/application/ports",
+    "app/adapters/api",
+    "app/adapters/repositories",
+    "app/adapters/gateways",
+    "app/infrastructure"
+  ],
+  "layers": {
+    "domain": [
+      "app/domain/entities",
+      "app/domain/services"
+    ],
+    "application": [
+      "app/application/use_cases",
+      "app/application/ports"
+    ],
+    "adapters": [
+      "app/adapters/api",
+      "app/adapters/repositories",
+      "app/adapters/gateways"
+    ],
+    "infrastructure": [
+      "app/infrastructure"
+    ]
+  },
+  "scaffold": "done",
+  "auto": true
+}
